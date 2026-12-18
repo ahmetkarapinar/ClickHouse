@@ -323,6 +323,8 @@ public:
 
     /// Enables lazy columns indexing optimization on hash join variants
     virtual void setEnableLazyColumnsIndexing(bool /*value*/) { }
+    /// Whether lazy columns indexing is enabled, see `setEnableLazyColumnsIndexing`.
+    [[nodiscard]] virtual bool isLazyColumnsIndexingEnabled() const { return false; }
 
 private:
     Block totals;

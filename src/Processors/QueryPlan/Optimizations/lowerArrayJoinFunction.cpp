@@ -90,11 +90,13 @@ size_t tryLowerArrayJoinFunction(QueryPlan::Node * parent_node, QueryPlan::Nodes
     return 3;
 }
 
-void lowerArrayJoinFunctions(QueryPlan::Node & root, QueryPlan::Nodes & nodes, const Optimization::ExtraSettings & settings)
+/// Returns whether some `arrayJoin` function was lowered.
+bool lowerArrayJoinFunctions(QueryPlan::Node & root, QueryPlan::Nodes & nodes, const Optimization::ExtraSettings & settings)
 {
     if (!settings.lower_array_join_function)
-        return;
+        return false;
 
+    bool changed = false;
     VectorWithMemoryTracking<QueryPlan::Node *> stack{&root};
     while (!stack.empty())
     {
@@ -102,10 +104,15 @@ void lowerArrayJoinFunctions(QueryPlan::Node & root, QueryPlan::Nodes & nodes, c
         stack.pop_back();
         /// the rest of the actions can have another `arrayJoin`, independent joins are a cross product
         if (tryLowerArrayJoinFunction(node, nodes, settings))
+        {
+            changed = true;
             stack.push_back(node);
+        }
         else
             stack.insert(stack.end(), node->children.begin(), node->children.end());
     }
+
+    return changed;
 }
 
 }

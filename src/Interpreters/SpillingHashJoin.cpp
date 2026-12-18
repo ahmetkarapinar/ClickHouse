@@ -615,6 +615,11 @@ void SpillingHashJoin::setEnableLazyColumnsIndexing(bool value)
     hash_join->setEnableLazyColumnsIndexing(value);
 }
 
+bool SpillingHashJoin::isLazyColumnsIndexingEnabled() const
+{
+    return hash_join->isLazyColumnsIndexingEnabled();
+}
+
 void SpillingHashJoin::checkTypesOfKeys(const Block & block) const
 {
     hash_join->checkTypesOfKeys(block);

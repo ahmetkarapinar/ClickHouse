@@ -1091,15 +1091,21 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     if (stopped_at_limit)
         return;
 
-    /// `EXPLAIN PLAN optimizations = N` limits only the first pass of this plan. The sub-plans optimized below must be complete:
-    /// some of them run during the optimization, e.g. a set built for the index analysis runs the plan of the CTE it reads.
+    /// After the first pass, `EXPLAIN PLAN optimizations = N` counts the rest in `budget`, which is only for this plan. The
+    /// sub-plans optimized below get the settings, so they are optimized fully: some of them run during the optimization,
+    /// e.g. a set built for the index analysis runs the plan of the CTE it reads.
+    QueryPlanOptimizations::OptimizationBudget budget;
     if (effective_settings.stop_at_optimizations_limit)
     {
+        /// The first pass stops at the limit, so it never exceeds it.
+        chassert(applied_optimizations <= effective_settings.max_optimizations_to_apply);
+        budget.left = effective_settings.max_optimizations_to_apply - applied_optimizations;
         effective_settings.stop_at_optimizations_limit = false;
         effective_settings.max_optimizations_to_apply = 0;
     }
 
-    QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this);
+    if (QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this, budget))
+        return;
 
     /// Defer set/CTE expansion: a distributed plan builds the sets on the initiator and ships
     /// their values with the worker tasks, so the non-serializable `CreatingSetsStep` expansion
@@ -1117,9 +1123,17 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     /// in this plan is claimed. `resolveMaterializingCTEs` then only
     /// materializes the CTEs that were not already materialized inplace.
     if (effective_settings.build_sets)
-        QueryPlanOptimizations::addStepsToBuildSets(effective_settings, *this, *root, nodes);
+    {
+        if (budget.isExhausted())
+            return;
+        budget.consume(QueryPlanOptimizations::addStepsToBuildSets(effective_settings, *this, *root, nodes));
+    }
     if (effective_settings.materialize_ctes)
-        QueryPlanOptimizations::resolveMaterializingCTEs(effective_settings, *this, *root, nodes);
+    {
+        if (budget.isExhausted())
+            return;
+        budget.consume(QueryPlanOptimizations::resolveMaterializingCTEs(effective_settings, *this, *root, nodes));
+    }
 }
 
 

@@ -12,8 +12,9 @@ Expression (Project names)
                 ReadFromSystemNumbers
 -- more than needed shows the fully optimized plan
 1
--- the join needs 5: at 5 it stays logical, at 6 the later passes make it physical
+-- the join needs 5 in the first pass; in the second pass, its fourth change makes it physical
 1
+0
 1
 -- the removal of redundant sortings counts as one optimization
 1	0	1
@@ -25,6 +26,9 @@ Expression (Project names)
 -- at the limit, the sets of IN are not built yet
 1
 0
+-- building the sets of IN is one optimization
+1
+1
 -- the option does not reach the plans optimized with the settings of the context
 1	1
 2	1

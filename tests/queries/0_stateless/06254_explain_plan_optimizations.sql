@@ -18,11 +18,17 @@ SELECT
     (SELECT groupArray(explain) FROM (EXPLAIN optimizations = 1000 SELECT k, c FROM (SELECT number % 10 AS k, count() AS c FROM numbers(1000) GROUP BY k) WHERE k = 3))
     = (SELECT groupArray(explain) FROM (EXPLAIN SELECT k, c FROM (SELECT number % 10 AS k, count() AS c FROM numbers(1000) GROUP BY k) WHERE k = 3));
 
-SELECT '-- the join needs 5: at 5 it stays logical, at 6 the later passes make it physical';
+SELECT '-- the join needs 5 in the first pass; in the second pass, its fourth change makes it physical';
+-- Each block of the second pass that changed the plan is one optimization: the filter given to the read, the join ordered
+-- and given a runtime filter, the filters pushed down again, the physical join, then the merge of the expressions it added.
+-- The blocks that changed nothing take no step.
+SET enable_join_runtime_filters = 1;
 SELECT countIf(explain LIKE '%JoinLogical%')
-FROM (EXPLAIN optimizations = 5 SELECT a.number, b.number FROM numbers(10) AS a INNER JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5);
+FROM (EXPLAIN optimizations = 8 SELECT a.number, b.number FROM numbers(10) AS a INNER JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5);
+SELECT countIf(explain LIKE '%JoinLogical%')
+FROM (EXPLAIN optimizations = 9 SELECT a.number, b.number FROM numbers(10) AS a INNER JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5);
 SELECT
-    (SELECT groupArray(explain) FROM (EXPLAIN optimizations = 6 SELECT a.number, b.number FROM numbers(10) AS a INNER JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5))
+    (SELECT groupArray(explain) FROM (EXPLAIN optimizations = 10 SELECT a.number, b.number FROM numbers(10) AS a INNER JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5))
     = (SELECT groupArray(explain) FROM (EXPLAIN SELECT a.number, b.number FROM numbers(10) AS a INNER JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5));
 
 SELECT '-- the removal of redundant sortings counts as one optimization';
@@ -53,6 +59,14 @@ SELECT countIf(explain LIKE '%DelayedCreatingSets%')
 FROM (EXPLAIN optimizations = 1 SELECT number FROM numbers(10) WHERE number IN (SELECT number FROM numbers(3)));
 SELECT countIf(explain LIKE '%DelayedCreatingSets%')
 FROM (EXPLAIN optimizations = 1000 SELECT number FROM numbers(10) WHERE number IN (SELECT number FROM numbers(3)));
+
+SELECT '-- building the sets of IN is one optimization';
+-- The first pass takes 2 and the filter given to the read 1, so the sets are built at 4.
+SELECT countIf(explain LIKE '%DelayedCreatingSets%')
+FROM (EXPLAIN optimizations = 3 SELECT number FROM numbers(10) WHERE number IN (SELECT number FROM numbers(3)));
+SELECT
+    (SELECT groupArray(explain) FROM (EXPLAIN optimizations = 4 SELECT number FROM numbers(10) WHERE number IN (SELECT number FROM numbers(3))))
+    = (SELECT groupArray(explain) FROM (EXPLAIN SELECT number FROM numbers(10) WHERE number IN (SELECT number FROM numbers(3))));
 
 SELECT '-- the option does not reach the plans optimized with the settings of the context';
 -- With the setting `query_plan_max_optimizations_to_apply` at some of these values instead, both queries throw TOO_MANY_QUERY_PLAN_OPTIMIZATIONS.

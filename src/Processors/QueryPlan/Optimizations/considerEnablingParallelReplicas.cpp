@@ -932,13 +932,14 @@ static bool decideAtBoundary(
     const CoordinatedReads * reads,
     const PlanWithParallelReplicas * replicas,
     const QueryPlan::Node * replicas_plan_boundary,
-    UInt64 undecided_query_key);
+    UInt64 undecided_query_key,
+    bool * changed = nullptr);
 
-void considerEnablingParallelReplicas(
+bool considerEnablingParallelReplicas(
     const QueryPlanOptimizationSettings & optimization_settings, QueryPlan::Node & root, QueryPlan & query_plan)
 {
     if (!optimization_settings.automatic_parallel_replicas_mode || !optimization_settings.query_plan_with_parallel_replicas_builder)
-        return;
+        return false;
 
     /// Everything from here on is paid whether or not the plan with parallel replicas is adopted,
     /// and these counters are the only way to see that cost from `system.query_log`. Building the plan
@@ -966,7 +967,7 @@ void considerEnablingParallelReplicas(
             getLogger("AutoParallelReplicas"),
             "force_optimize_projection or force_optimize_projection_name is set, cannot guarantee projection usage. "
             "Skipping optimization");
-        return;
+        return false;
     }
 
     /// A plan that builds a set is rooted in the `CreatingSetStep` that fills it, and that root is what
@@ -986,7 +987,7 @@ void considerEnablingParallelReplicas(
     {
         ProfileEvents::increment(ProfileEvents::AutoParallelReplicasSkippedDueToQuery);
         LOG_TRACE(getLogger("AutoParallelReplicas"), "The plan builds a set, its root must be preserved. Skipping optimization");
-        return;
+        return false;
     }
 
     Stack stack;
@@ -1033,7 +1034,7 @@ void considerEnablingParallelReplicas(
             getLogger("AutoParallelReplicas"),
             "Some steps in the plan don't support dataflow statistics collection. Skipping optimization. Unsupported steps: {}",
             unsupported_steps);
-        return;
+        return false;
     }
 
     /// Building the parallel-replicas plan below re-plans the query from scratch, which is expensive.
@@ -1119,7 +1120,7 @@ void considerEnablingParallelReplicas(
                 "less than the {} required by automatic_parallel_replicas_min_bytes_per_replica",
                 max_bytes_to_read / num_replicas,
                 min_bytes_per_replica);
-            return;
+            return false;
         }
     }
 
@@ -1164,6 +1165,7 @@ void considerEnablingParallelReplicas(
     /// plan. Everything else - adopting, collecting, or no remembered boundary - needs that plan: the cached key
     /// cannot see everything that decides where the replicas' half ends, so the plan names the boundary and the
     /// decision is taken again there.
+    bool changed = false;
     if (remembered_coordinated_read
         && !decideAtBoundary(
             optimization_settings,
@@ -1174,11 +1176,12 @@ void considerEnablingParallelReplicas(
             /*reads=*/nullptr,
             /*replicas=*/nullptr,
             /*replicas_plan_boundary=*/nullptr,
-            undecided_query_key))
+            undecided_query_key,
+            &changed))
     {
         /// Counted here rather than at each decline in `decideAtBoundary`, so that none of them is missed.
         ProfileEvents::increment(ProfileEvents::AutomaticParallelReplicasDecidedWithoutBuildingPlan);
-        return;
+        return changed;
     }
 
     /// The last build of the replicas plan for this plan ended without a decision, so this one would likely end
@@ -1208,7 +1211,7 @@ void considerEnablingParallelReplicas(
                     "The last build of the plan with parallel replicas ended without a decision. Not building it, "
                     "{} more executions skip it",
                     retry_after - turn - 1);
-                return;
+                return changed;
             }
         }
     }
@@ -1235,10 +1238,10 @@ void considerEnablingParallelReplicas(
     {
         case PlanWithParallelReplicas::SkipReason::Settings:
             ProfileEvents::increment(ProfileEvents::AutoParallelReplicasSkippedDueToSettings);
-            return;
+            return changed;
         case PlanWithParallelReplicas::SkipReason::QueryShape:
             ProfileEvents::increment(ProfileEvents::AutoParallelReplicasSkippedDueToQuery);
-            return;
+            return changed;
         case PlanWithParallelReplicas::SkipReason::None:
             break;
     }
@@ -1267,7 +1270,7 @@ void considerEnablingParallelReplicas(
             end_undecided(ProfileEvents::AutoParallelReplicasPlansNotComparable);
         else
             end_undecided(ProfileEvents::AutoParallelReplicasPlanWithoutParallelReplicas);
-        return;
+        return changed;
     }
     LOG_TRACE(getLogger("AutoParallelReplicas"), "Top node of replicas plan: {}", replicas_plan_boundary->step->getName());
 
@@ -1296,7 +1299,7 @@ void considerEnablingParallelReplicas(
             explainWithHashes(*plan_with_parallel_replicas, pr_node_hashes),
             explainWithHashes(query_plan, nopr_matching_hashes));
         end_undecided(ProfileEvents::AutoParallelReplicasPlansNotComparable);
-        return;
+        return changed;
     }
     single_replica_plan_boundary_hash = statistics_keys.at(single_replica_plan_boundary);
 
@@ -1314,7 +1317,7 @@ void considerEnablingParallelReplicas(
             getLogger("AutoParallelReplicas"),
             "The single-node plan and the replicas plan do not agree about the read coordinated between the "
             "replicas, or more than one is. Skipping optimization");
-        return;
+        return changed;
     }
     if (!found_coordinated_read)
     {
@@ -1323,7 +1326,7 @@ void considerEnablingParallelReplicas(
             getLogger("AutoParallelReplicas"),
             "No read below the node whose output the replicas ship is coordinated between them, so nothing "
             "would be parallelized. Skipping optimization");
-        return;
+        return changed;
     }
 
     if (reads.several_lazy_reads)
@@ -1347,8 +1350,10 @@ void considerEnablingParallelReplicas(
         &reads,
         &build_result,
         replicas_plan_boundary,
-        undecided_query_key);
+        undecided_query_key,
+        &changed);
     chassert(!needs_replicas_plan);
+    return changed;
 }
 
 /// Prices the query at `single_replica_plan_boundary` and then parallelizes it, leaves it alone, or
@@ -1366,7 +1371,8 @@ static bool decideAtBoundary(
     const CoordinatedReads * const reads,
     const PlanWithParallelReplicas * const replicas,
     const QueryPlan::Node * const replicas_plan_boundary,
-    const UInt64 undecided_query_key)
+    const UInt64 undecided_query_key,
+    bool * changed)
 {
     /// Remembered only when the replicas plan was built for this execution: from a remembered boundary the same
     /// outcome is reached without building it.
@@ -1636,6 +1642,8 @@ static bool decideAtBoundary(
                     "Replacing the plan with the parallel replicas one for hash {}",
                     single_replica_plan_boundary_hash);
                 query_plan.replaceNodeWithPlan(query_plan.getRootNode(), std::move(*replicas->plan));
+                if (changed)
+                    *changed = true;
                 /// The one event that says the optimization changed this query. `ParallelReplicasQueryCount`
                 /// does not: building the plan above increments it even when the plan is thrown away. Counted
                 /// after the swap, not before: the swap can throw, and a query that failed on the way there

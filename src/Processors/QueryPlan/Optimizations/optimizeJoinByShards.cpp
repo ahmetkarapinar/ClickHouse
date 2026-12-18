@@ -317,13 +317,13 @@ struct JoinsAndSourcesWithCommonPrimaryKeyPrefix
     bool is_reverse_order = false;
 };
 
-/// Apply the sharding optimization for the chosen joins.
-static void apply(struct JoinsAndSourcesWithCommonPrimaryKeyPrefix & data)
+/// Apply the sharding optimization for the chosen joins. Returns whether it was applied.
+static bool apply(struct JoinsAndSourcesWithCommonPrimaryKeyPrefix & data)
 {
     // std::cerr << "... apply for prefix " << data.common_prefix << " and joins " << data.joins.size() << std::endl;
 
     if (data.common_prefix == 0 || (data.joins.empty() && data.multiway_joins.empty()))
-        return;
+        return false;
 
     /// Here we take all the parts from all the sources.
     /// Update part index to restore back the set of parts.
@@ -416,6 +416,8 @@ static void apply(struct JoinsAndSourcesWithCommonPrimaryKeyPrefix & data)
     /// Do not break shards after full_sorting_merge JOIN. For hash join it is automatically true.
     for (const auto & join_step : data.joins_to_keep_in_order)
         join_step->keepLeftPipelineLayout();
+
+    return true;
 }
 
 /// Join can be executed by independent shards if the same sharding can apply for the keft and right part,
@@ -434,8 +436,10 @@ static void apply(struct JoinsAndSourcesWithCommonPrimaryKeyPrefix & data)
 /// * can be enforced for fill_sorting_merge JOIN and Sorting step added for it
 ///
 /// The algorithm finds as many JOIN steps as it can and apply optimization for the minimum possible prefix.
-void optimizeJoinByShards(QueryPlan::Node & root)
+bool optimizeJoinByShards(QueryPlan::Node & root)
 {
+    bool changed = false;
+
     /// The algorithm is basically DFS which build the Result structure for the every child step,
     /// And then update the Result for the current step or apply the optimization.
     struct Result
@@ -551,7 +555,7 @@ void optimizeJoinByShards(QueryPlan::Node & root)
                 /// columns, so they are not in the shard of the left key, and no join above can be sharded by it.
                 if (isRightOrFull(kind))
                 {
-                    apply(result->joins);
+                    changed |= apply(result->joins);
                     result.reset();
                 }
             }
@@ -639,13 +643,15 @@ void optimizeJoinByShards(QueryPlan::Node & root)
 
         for (auto & cur_result : frame.results)
             if (cur_result)
-                apply(cur_result->joins);
+                changed |= apply(cur_result->joins);
 
         stack.pop();
     }
 
     if (result)
-        apply(result->joins);
+        changed |= apply(result->joins);
+
+    return changed;
 }
 
 /// Shard a `parallel_full_sorting_merge` join into independent per-shard merge joins by the hash of the
@@ -658,11 +664,13 @@ void optimizeJoinByShards(QueryPlan::Node & root)
 /// (`JoinStep::enableJoinByLayers` -> `joinPipelinesYShapedByShards`). Because the partitioning depends only
 /// on the join-key values (and equal values hash equally through `LowCardinality`/`Nullable` wrappers, per
 /// `IColumn::computeHashInto`), equal keys land in the same shard on both sides. The join output is unordered.
-void optimizeParallelFullSortingMergeJoin(QueryPlan::Node & root, size_t num_shards)
+bool optimizeParallelFullSortingMergeJoin(QueryPlan::Node & root, size_t num_shards)
 {
     /// Need at least two shards to gain anything; with one shard this is a plain single merge join.
     if (num_shards <= 1)
-        return;
+        return false;
+
+    bool changed = false;
 
     StackWithMemoryTracking<QueryPlan::Node *> stack;
     stack.push(&root);
@@ -755,6 +763,7 @@ void optimizeParallelFullSortingMergeJoin(QueryPlan::Node & root, size_t num_sha
                         for (size_t i = 0; i < clause.key_names_left.size(); ++i)
                             sharding.emplace_back(clause.key_names_left[i], clause.key_names_right[i]);
                         join_step->enableJoinByLayers(std::move(sharding));
+                        changed = true;
                     }
                 }
             }
@@ -763,6 +772,8 @@ void optimizeParallelFullSortingMergeJoin(QueryPlan::Node & root, size_t num_sha
         for (auto * child : node->children)
             stack.push(child);
     }
+
+    return changed;
 }
 
 
@@ -1001,23 +1012,24 @@ static bool partsFollowPartitionKey(const ReadFromMergeTree & reading, const Ran
     return true;
 }
 
-static void tryJoinByPartitions(QueryPlan::Node & node, JoinStep & join_step)
+/// Returns whether the join was split by partitions.
+static bool tryJoinByPartitions(QueryPlan::Node & node, JoinStep & join_step)
 {
     /// A hash join, or a hash join which can spill to disk: every group of partitions gets its own
     /// (see `IJoin::cloneForShard`).
     const auto & join = join_step.getJoin();
     if (!typeid_cast<const HashJoin *>(join.get()) && !typeid_cast<const SpillingHashJoin *>(join.get()))
-        return;
+        return false;
 
     if (!join->isCloneForShardSupported())
-        return;
+        return false;
 
     const auto & table_join = join->getTableJoin();
     auto kind = table_join.kind();
     if (!(isInner(kind) || isLeft(kind) || isRight(kind) || isFull(kind))
         || table_join.strictness() == JoinStrictness::Asof
         || table_join.getClauses().size() != 1)
-        return;
+        return false;
 
     const auto & clause = table_join.getClauses().front();
 
@@ -1028,7 +1040,7 @@ static void tryJoinByPartitions(QueryPlan::Node & node, JoinStep & join_step)
     auto * left_reading = findReadingForJoinByPartitions(*node.children[left_input], left_dag);
     auto * right_reading = findReadingForJoinByPartitions(*node.children[1 - left_input], right_dag);
     if (!left_reading || !right_reading)
-        return;
+        return false;
 
     VectorWithMemoryTracking<size_t> used_keys;
     VectorWithMemoryTracking<size_t> right_used_keys;
@@ -1038,7 +1050,7 @@ static void tryJoinByPartitions(QueryPlan::Node & node, JoinStep & join_step)
         right_reading->getStorageMetadata()->getPartitionKey(), *right_dag, clause.key_names_right, right_used_keys);
     if (!left_partition_key || !right_partition_key || used_keys.empty()
         || left_partition_key->getTreeHash(/*ignore_aliases=*/ true) != right_partition_key->getTreeHash(/*ignore_aliases=*/ true))
-        return;
+        return false;
 
     auto get_analysis = [](ReadFromMergeTree & reading)
     {
@@ -1089,13 +1101,13 @@ static void tryJoinByPartitions(QueryPlan::Node & node, JoinStep & join_step)
     };
     const bool skips_partitions = has_partitions_to_skip(left_partitions) || has_partitions_to_skip(right_partitions);
     if (num_layers == 0 || (num_layers == 1 && (one_stream_per_layer || !skips_partitions)))
-        return;
+        return false;
 
     /// Of all the parts to read: a part which is not read because the other table does not have its
     /// partition must be in the partition of its rows as well.
     if (!partsFollowPartitionKey(*left_reading, left_analysis->parts_with_ranges)
         || !partsFollowPartitionKey(*right_reading, right_analysis->parts_with_ranges))
-        return;
+        return false;
 
     UnorderedMapWithMemoryTracking<String, size_t> layer_of_partition;
 
@@ -1190,6 +1202,7 @@ static void tryJoinByPartitions(QueryPlan::Node & node, JoinStep & join_step)
         sharding.emplace_back(clause.key_names_left[key], clause.key_names_right[key]);
     sharding.shard_streams = std::move(layer_streams);
     join_step.enableJoinByLayers(std::move(sharding));
+    return true;
 }
 
 /// Execute a hash join of two MergeTree reads partition by partition.
@@ -1206,8 +1219,9 @@ static void tryJoinByPartitions(QueryPlan::Node & node, JoinStep & join_step)
 /// partitions, every partition is a group, and the streams are divided between the groups by their sizes.
 ///
 /// Unlike `optimizeJoinByShards`, it applies to a single join whose inputs read MergeTree tables directly.
-void optimizeJoinByPartitions(QueryPlan::Node & root)
+bool optimizeJoinByPartitions(QueryPlan::Node & root)
 {
+    bool changed = false;
     StackWithMemoryTracking<QueryPlan::Node *> stack;
     stack.push(&root);
 
@@ -1221,8 +1235,10 @@ void optimizeJoinByPartitions(QueryPlan::Node & root)
 
         auto * join_step = typeid_cast<JoinStep *>(node->step.get());
         if (join_step && node->children.size() == 2 && !join_step->isJoinByLayersEnabled())
-            tryJoinByPartitions(*node, *join_step);
+            changed |= tryJoinByPartitions(*node, *join_step);
     }
+
+    return changed;
 }
 
 }

@@ -1222,7 +1222,9 @@ static bool isRowScanPassThroughStep(const IQueryPlanStep * step)
 /// with virtual columns for direct index reads (both WHERE and PREWHERE clauses).
 ///
 /// See TextIndexDAGReplacer class for more details.
-void processAndOptimizeTextIndexFunctions(
+///
+/// Returns whether some step was rewritten or merged.
+bool processAndOptimizeTextIndexFunctions(
     const Stack & stack,
     QueryPlan::Nodes & nodes,
     bool direct_read_from_text_index,
@@ -1233,7 +1235,7 @@ void processAndOptimizeTextIndexFunctions(
     const auto & frame = stack.back();
     ReadFromMergeTree * read_from_merge_tree_step = typeid_cast<ReadFromMergeTree *>(frame.node->step.get());
     if (!read_from_merge_tree_step)
-        return;
+        return false;
 
     /// Text index conditions used to rewrite text-search functions. Direct-read-eligible entries come from the
     /// analyzed skip indexes; the rest are filled in from the index definitions, so the rewrite also covers the
@@ -1242,7 +1244,7 @@ void processAndOptimizeTextIndexFunctions(
     collectTextIndexReadInfos(read_from_merge_tree_step, find_single_node_read, text_index_infos);
     collectTextIndexInjectInfos(read_from_merge_tree_step, text_index_infos);
     if (text_index_infos.empty())
-        return;
+        return false;
 
     /// This step can be visited by the pass more than once, because a Merge child plan is optimized
     /// again after ReadFromMerge pushes a filter down into it (StorageMerge), and because the same
@@ -1269,6 +1271,8 @@ void processAndOptimizeTextIndexFunctions(
         prewhere_optimized = processAndOptimizeTextIndexFunctionsInPrewhere(*read_from_merge_tree_step, prewhere_info, text_index_infos, direct_read_allowed);
     }
 
+    bool changed = prewhere_optimized;
+
     /// A first-pass optimization can leave an `ExpressionStep` on top of the read step and hide the
     /// filter. Merge it into the filter above so direct read stays possible.
     auto walk_begin = stack.rbegin() + 1;
@@ -1276,7 +1280,10 @@ void processAndOptimizeTextIndexFunctions(
     {
         QueryPlan::Node * node_above = (stack.rbegin() + 2)->node;
         if (typeid_cast<FilterStep *>(node_above->step.get()) && tryMergeExpressions(node_above, nodes, settings))
+        {
             ++walk_begin; /// the merged-away step is detached now, the filter sits directly above the scan
+            changed = true;
+        }
     }
 
     /// The scan column that each output of the steps walked so far is an alias of, e.g. `__table1.s` -> `s`.
@@ -1363,6 +1370,7 @@ void processAndOptimizeTextIndexFunctions(
             new_filter_step->setOptimizeConstantColumnsAfterFilter(filter_step->getOptimizeConstantColumnsAfterFilter());
             new_filter_step->setStepDescription(*step);
             node->step = std::move(new_filter_step);
+            changed = true;
             continue;
         }
 
@@ -1385,7 +1393,10 @@ void processAndOptimizeTextIndexFunctions(
             new_step = std::make_unique<ExpressionStep>(input_header, dag.clone());
         new_step->setStepDescription(*step);
         node->step = std::move(new_step);
+        changed = true;
     }
+
+    return changed;
 }
 
 }

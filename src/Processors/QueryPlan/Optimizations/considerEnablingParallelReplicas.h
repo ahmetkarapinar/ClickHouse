@@ -10,7 +10,8 @@ namespace QueryPlanOptimizations
 {
 
 /// Heuristic-based algorithm to decide whether to enable parallel replicas for the given query.
-void considerEnablingParallelReplicas(
+/// Returns whether the plan was changed: replaced with the plan with parallel replicas, or instrumented to collect statistics.
+bool considerEnablingParallelReplicas(
     const QueryPlanOptimizationSettings & optimization_settings, QueryPlan::Node & root, QueryPlan & query_plan);
 
 }

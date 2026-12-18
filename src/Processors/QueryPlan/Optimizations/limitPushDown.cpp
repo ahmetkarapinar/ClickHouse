@@ -187,26 +187,27 @@ static UInt64 getLimitAboveLimitBy(const Stack & stack, const LimitByStep & limi
     return limit->getLimitForSorting();
 }
 
-void pushLimitByIntoSort(const Stack & stack, bool push_down_limit)
+/// Returns true if it changed the `LIMIT BY` hint of the sorting or made a read prefer multiple streams.
+bool pushLimitByIntoSort(const Stack & stack, bool push_down_limit)
 {
     QueryPlan::Node & node = *stack.back().node;
     if (node.children.size() != 1)
-        return;
+        return false;
 
     auto * limit_by = typeid_cast<LimitByStep *>(node.step.get());
     if (!limit_by)
-        return;
+        return false;
 
     /// There is a ExpressionStep before LimitBy. Skip it.
     QueryPlan::Node * expr_node = node.children.front();
     auto * expr_step = typeid_cast<ExpressionStep *>(expr_node->step.get());
     if (!expr_step || expr_node->children.size() != 1)
-        return;
+        return false;
 
     QueryPlan::Node * sort_node = expr_node->children.front();
     auto * sort = typeid_cast<SortingStep *>(sort_node->step.get());
     if (!sort || sort_node->children.size() != 1)
-        return;
+        return false;
 
     /// `arrayJoin` in the expression above sort changes row cardinality after the sort runs.
     /// A per-stream `LimitByTransform` attached to the sort would truncate input rows BEFORE
@@ -214,7 +215,7 @@ void pushLimitByIntoSort(const Stack & stack, bool push_down_limit)
     /// See issue #82279 for sibling guards in `liftUpFunctions`, `optimizeLazyMaterialization`,
     /// `optimizeTopK`, and `topKThroughJoin`.
     if (expr_step->getExpression().hasArrayJoin())
-        return;
+        return false;
 
     /// Pushing down `LIMIT BY` adds a parallel pre-cap before the final single-stream
     /// `LimitByStep`. Each stream can reduce its row count before the final merge to
@@ -234,14 +235,15 @@ void pushLimitByIntoSort(const Stack & stack, bool push_down_limit)
     const auto & limit_by_columns = limit_by->getColumns();
     if (getCollationAwareSortPrefixInColumns(sort->getSortDescription(), limit_by_columns, *limit_by->getInputHeaders().front()).size()
         != limit_by_columns.size())
-        return;
+        return false;
 
     const UInt64 length = limit_by->getGroupLength();
     const UInt64 offset = limit_by->getGroupOffset();
     if (length == 0 || length > std::numeric_limits<UInt64>::max() - offset)
-        return;
+        return false;
 
     const UInt64 limit = push_down_limit ? getLimitAboveLimitBy(stack, *limit_by) : 0;
+    bool changed = !sort->hasSameLimitByHint(limit_by->getColumns(), length, offset, limit, limit_by->alwaysReadTillEnd());
     sort->updateLimitByHint(limit_by->getColumns(), length, offset, limit, limit_by->alwaysReadTillEnd());
 
     /// The pre-filter runs per stream, so the pipeline below the sort must keep several streams:
@@ -250,7 +252,8 @@ void pushLimitByIntoSort(const Stack & stack, bool push_down_limit)
     /// the hint, because `optimizeReadInOrder` runs before this pass (it converts the sort to
     /// `FinishSorting`) and therefore cannot see the hint.
     if (sort->willAddPerStreamLimitBy())
-        preferMultipleStreamsForReadingBelow(sort_node->children.front());
+        changed |= preferMultipleStreamsForReadingBelow(sort_node->children.front());
+    return changed;
 }
 
 }

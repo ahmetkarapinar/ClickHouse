@@ -410,6 +410,7 @@ public:
 
     /// The query takes no row from this read, so `selectRangesToRead` does not analyze its ranges.
     void setNoRowsNeeded() { no_rows_needed = true; }
+    [[nodiscard]] bool isNoRowsNeeded() const { return no_rows_needed; }
 
     /// Returns `false` if requested reading cannot be performed.
     bool requestReadingInOrder(size_t prefix_size, int direction, size_t read_limit, size_t query_limit = 0);
@@ -555,6 +556,7 @@ public:
     bool isParallelReadingFromReplicas() const { return is_parallel_reading_from_replicas; }
     void disableQueryConditionCache() { allow_query_condition_cache = false; }
     void disableSpreadingSmallRead() { allow_spreading_small_read = false; }
+    [[nodiscard]] bool isSpreadingSmallReadAllowed() const { return allow_spreading_small_read; }
 
     /// After projection optimization, ReadFromMergeTree may be replaced with a new reading step, and the ParallelReadingExtension must be forwarded to the new step.
     /// Meanwhile, the ParallelReadingExtension originally in ReadFromMergeTree might be clear.
@@ -698,6 +700,11 @@ public:
     void enableSealGatedReading(VectorWithMemoryTracking<RuntimeFilterIndexAnalysisDescriptor> pk_prefix_filters)
     {
         seal_gated_reading = SealGatedReading{std::move(pk_prefix_filters)};
+    }
+    /// The filters of `enableSealGatedReading`, or null if it is off.
+    [[nodiscard]] const VectorWithMemoryTracking<RuntimeFilterIndexAnalysisDescriptor> * getSealGatedReadingFilters() const
+    {
+        return seal_gated_reading ? &seal_gated_reading->pk_prefix_filters : nullptr;
     }
 
     const ProjectionIndexReadDescription & getProjectionIndexReadDescription() const { return projection_index_read_desc; }

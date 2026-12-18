@@ -414,6 +414,9 @@ public:
     {
     }
 
+    /// Whether the visit changed the plan.
+    bool changed = false;
+
     bool visitTopDownImpl(QueryPlan::Node *, QueryPlan::Node *)
     {
         return true;
@@ -441,6 +444,7 @@ public:
 
         node->step = std::make_unique<ParallelReplicasSplitStep>(union_node.step->getOutputHeader());
         node->children = {&union_node};
+        changed = true;
     }
 
     /// If `node` is an eligible JOIN whose coordinated-side child is a split marker, pull the split above the
@@ -479,14 +483,15 @@ public:
 
         node->step = std::make_unique<ParallelReplicasSplitStep>(join_node.step->getOutputHeader());
         node->children = {&join_node};
+        changed = true;
     }
 
     /// A split marker passes `BuildRuntimeFilterStep` on the build side of a join so that it can be lifted
     /// above the join next. If the join stays local, the filter has to be built on the initiator from the
     /// whole build side: inside the fragment, every replica builds a filter from its own share of the rows,
     /// and the initiator would prune the probe side with a partial filter. Move the split back below the
-    /// lowest `BuildRuntimeFilterStep` it has passed.
-    static void moveBuildRuntimeFiltersAboveSplit(QueryPlan::Node * split_node)
+    /// lowest `BuildRuntimeFilterStep` it has passed. Returns whether a step was moved.
+    static bool moveBuildRuntimeFiltersAboveSplit(QueryPlan::Node * split_node)
     {
         size_t steps_to_move = 0;
         size_t depth = 0;
@@ -508,6 +513,8 @@ public:
             child->step->updateInputHeader(child->children.front()->step->getOutputHeader());
             node = child;
         }
+
+        return steps_to_move != 0;
     }
 
     void visitBottomUpImpl(QueryPlan::Node * current_node, QueryPlan::Node * parent_node)
@@ -519,7 +526,7 @@ public:
         if (typeid_cast<const JoinStepLogical *>(current_node->step.get()))
             for (auto * child : current_node->children)
                 if (typeid_cast<const ParallelReplicasSplitStep *>(child->step.get()))
-                    moveBuildRuntimeFiltersAboveSplit(child);
+                    changed |= moveBuildRuntimeFiltersAboveSplit(child);
 
         if (!parent_node)
             return;
@@ -543,6 +550,7 @@ public:
             /// the new child, since the split step just passes data through.
             std::swap(current_node->step, parent_node->step);
             parent_node->step->updateInputHeader(current_node->step->getOutputHeader());
+            changed = true;
             return;
         }
 
@@ -552,6 +560,7 @@ public:
         {
             std::swap(current_node->step, parent_node->step);
             parent_node->step->updateInputHeader(current_node->step->getOutputHeader());
+            changed = true;
 
             /// The limit hint only makes the preliminary DISTINCT stop reading its streams once each has enough distinct rows.
             /// The last chunk still passes through whole, so the hint does not bound what a replica sends. A final DISTINCT and
@@ -640,6 +649,7 @@ public:
             final_aggregation_step->setStepDescription("merge");
             parent_node->step = std::move(final_aggregation_step);
             parent_node->children = {&new_split_node};
+            changed = true;
             return;
         }
 
@@ -683,6 +693,7 @@ public:
             merging_sorted_step->setStepDescription("merge sorted streams from replicas");
             parent_node->step = std::move(merging_sorted_step);
             parent_node->children = {&new_split_node};
+            changed = true;
             return;
         }
 
@@ -707,6 +718,7 @@ public:
             local_limit_node.step->setStepDescription("local LIMIT");
             local_limit_node.children = {fragment_child};
             original_split_node->children = {&local_limit_node};
+            changed = true;
             return;
         }
     }
@@ -763,6 +775,9 @@ public:
     {
     }
 
+    /// Whether the visit changed the plan.
+    bool changed = false;
+
     bool visitTopDownImpl(QueryPlan::Node *, QueryPlan::Node *)
     {
         return true;
@@ -789,6 +804,7 @@ public:
             return;
 
         query_plan.replaceNodeWithPlan(current_node, std::move(*parallel_replicas_plan));
+        changed = true;
     }
 
 private:
@@ -930,12 +946,12 @@ static bool planHasFinalMergeTreeRead(const QueryPlan::Node * node)
 /// first, so that the rest of the pass treats a `Merge` exactly like a `UNION ALL` over its underlying
 /// tables. Ineligible ones (a child which is not a plain `MergeTree` read, a `FINAL` read, nothing to read)
 /// are left as they are and read by a single replica. Call it only once the plan is known to distribute
-/// something - see the caller.
-static void expandMergeReadsForParallelReplicas(QueryPlan & query_plan)
+/// something - see the caller. Returns whether a read was expanded.
+static bool expandMergeReadsForParallelReplicas(QueryPlan & query_plan)
 {
     auto * root = query_plan.getRootNode();
     if (!root)
-        return;
+        return false;
 
     /// Collect first: the expansion replaces the step of a visited node.
     VectorWithMemoryTracking<QueryPlan::Node *> merge_nodes;
@@ -950,28 +966,35 @@ static void expandMergeReadsForParallelReplicas(QueryPlan & query_plan)
                 merge_nodes.push_back(&node);
         });
 
+    bool changed = false;
     for (auto * node : merge_nodes)
     {
         auto & merge = typeid_cast<ReadFromMerge &>(*node->step);
         if (!merge.getExpandableReads(mergeTreeReadCanBeShipped).empty())
+        {
             query_plan.replaceNodeWithPlan(node, merge.expandForParallelReplicas());
+            changed = true;
+        }
     }
+
+    return changed;
 }
 
 /// Insertion phase: put a ParallelReplicasSplitStep directly above every eligible MergeTree read.
 /// Raising the markers up the plan (through expressions, aggregation and unions) and rewriting them
 /// into a distributed read is done by the phases below. The planner now builds only a plain local plan.
-static void insertParallelReplicasSplit(QueryPlan & query_plan, QueryPlan::Nodes & nodes)
+/// Returns whether the plan was changed.
+static bool insertParallelReplicasSplit(QueryPlan & query_plan, QueryPlan::Nodes & nodes)
 {
     auto * root = query_plan.getRootNode();
     if (!root)
-        return;
+        return false;
 
     /// TODO: distribute the non-FINAL reads and keep only the FINAL ones local.
     /// Union with a mix of local and distributed branches currently is not supported,
     /// it can produce wrong results
     if (planHasFinalMergeTreeRead(root))
-        return;
+        return false;
 
     /// Ask first whether anything would be distributed once the `Merge` reads are expanded into unions of
     /// the reads of their underlying tables. The answer is not a property of one read: a `FULL`/`CROSS` join
@@ -980,18 +1003,18 @@ static void insertParallelReplicasSplit(QueryPlan & query_plan, QueryPlan::Nodes
     /// reads. Deciding up front is what keeps a query which is not distributed on the plan it would have
     /// without the feature, instead of on a union nothing distributes.
     if (collectReadsToDistribute(root, /*consider_merges=*/ true).empty())
-        return;
+        return false;
 
     /// Now the same union and aggregation splitting as for a plain `MergeTree` table applies to a `Merge`.
     /// Every eligible one is expanded, including a `Merge` on the broadcast side of a join, which has no read
     /// of its own to distribute but is shipped inside the fragment and read in full by every replica.
-    expandMergeReadsForParallelReplicas(query_plan);
+    const bool expanded = expandMergeReadsForParallelReplicas(query_plan);
 
     UnorderedSetWithMemoryTracking<const QueryPlan::Node *> eligible;
     for (const auto & read : collectReadsToDistribute(root))
         eligible.insert(read.node);
     if (eligible.empty())
-        return;
+        return expanded;
 
     /// The split step is created directly above the read. When converting the split marker into a
     /// distributed fragment, the fragment's execution context is taken from the ReadFromMergeTree step.
@@ -1006,7 +1029,7 @@ static void insertParallelReplicasSplit(QueryPlan & query_plan, QueryPlan::Nodes
     if (eligible.contains(root))
     {
         query_plan.replaceRootNode(make_split_above(root));
-        return;
+        return true;
     }
 
     /// Collect (parent, child index) of every eligible read first, then wrap — avoids mutating the tree
@@ -1025,25 +1048,35 @@ static void insertParallelReplicasSplit(QueryPlan & query_plan, QueryPlan::Nodes
 
     for (auto & [parent, i] : to_wrap)
         parent->children[i] = make_split_above(parent->children[i]);
+
+    /// `eligible` is not empty and does not contain the root, so at least one read was wrapped.
+    return true;
 }
 
-void applyParallelReplicas(
+bool applyParallelReplicas(
     QueryPlan & query_plan, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings &, const Optimization::ExtraSettings &);
 
-void applyParallelReplicas(
+/// Returns whether the plan was changed.
+bool applyParallelReplicas(
     QueryPlan & query_plan,
     QueryPlan::Nodes & nodes,
     const QueryPlanOptimizationSettings & settings,
     const Optimization::ExtraSettings & extra_settings)
 {
     if (!settings.enable_parallel_replicas)
-        return;
+        return false;
 
-    insertParallelReplicasSplit(query_plan, nodes);
+    bool changed = insertParallelReplicasSplit(query_plan, nodes);
 
-    ApplyParallelReplicasVisitor(query_plan.getRootNode(), nodes, settings, extra_settings).visit();
+    ApplyParallelReplicasVisitor apply_visitor(query_plan.getRootNode(), nodes, settings, extra_settings);
+    apply_visitor.visit();
+    changed |= apply_visitor.changed;
 
-    ConvertToDistributedVisitor(query_plan).visit();
+    ConvertToDistributedVisitor convert_visitor(query_plan);
+    convert_visitor.visit();
+    changed |= convert_visitor.changed;
+
+    return changed;
 }
 
 }

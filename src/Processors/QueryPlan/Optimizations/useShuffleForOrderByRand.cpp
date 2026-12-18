@@ -22,7 +22,8 @@ namespace DB::QueryPlanOptimizations
 ///
 /// It is applied at the end of the optimization, so that all optimizations that work with `SortingStep`
 /// (lazy materialization, distributed sorting, etc.) have already been applied.
-void useShuffleForOrderByRand(QueryPlan::Node & node)
+/// Returns true if it replaced the sorting.
+bool useShuffleForOrderByRand(QueryPlan::Node & node)
 {
     auto * sorting = typeid_cast<SortingStep *>(node.step.get());
     if (!sorting
@@ -30,11 +31,11 @@ void useShuffleForOrderByRand(QueryPlan::Node & node)
         || sorting->hasPartitions()
         || sorting->isSortingForMergeJoin()
         || sorting->hasTopKThresholdTracker())
-        return;
+        return false;
 
     const auto & description = sorting->getSortDescription();
     if (description.size() != 1 || description.front().with_fill || description.front().collator)
-        return;
+        return false;
 
     const UInt64 limit = sorting->getLimit();
     const auto & sort_settings = sorting->getSettings();
@@ -42,27 +43,27 @@ void useShuffleForOrderByRand(QueryPlan::Node & node)
     /// `ShuffleStep` cannot spill to disk, even with a finite `LIMIT`.
     /// Preserve external sorting whenever it is configured, since the sample may still exceed memory.
     if (sort_settings.max_bytes_in_block_before_external_sort || sort_settings.max_bytes_in_query_before_external_sort)
-        return;
+        return false;
 
     /// The limits for sorting are checked by the sorting transforms.
     if (sort_settings.size_limits.hasLimits())
-        return;
+        return false;
 
     if (node.children.size() != 1)
-        return;
+        return false;
 
     /// The sort column must be calculated by `rand()` right before the sorting, and nothing else may depend on its value,
     /// because the values are replaced. If it was calculated earlier (e.g. used in WHERE), it is an input of this step.
     const auto * expression = typeid_cast<const ExpressionStep *>(node.children.front()->step.get());
     if (!expression)
-        return;
+        return false;
 
     const auto & dag = expression->getExpression();
     const auto & key_column_name = description.front().column_name;
 
     const ActionsDAG::Node * key_output = dag.tryFindInOutputs(key_column_name);
     if (!key_output)
-        return;
+        return false;
 
     UnorderedMapWithMemoryTracking<const ActionsDAG::Node *, size_t> num_parents;
     for (const auto & dag_node : dag.getNodes())
@@ -77,30 +78,30 @@ void useShuffleForOrderByRand(QueryPlan::Node & node)
     /// The key may be an alias of `rand()` (e.g. `SELECT rand() AS r ... ORDER BY r`).
     const ActionsDAG::Node * key_node = key_output;
     if (num_outputs[key_node] != 1 || num_parents[key_node] != 0)
-        return;
+        return false;
 
     while (key_node->type == ActionsDAG::ActionType::ALIAS)
     {
         key_node = key_node->children.front();
         if (num_parents[key_node] != 1 || num_outputs.contains(key_node))
-            return;
+            return false;
     }
 
     if (key_node->type != ActionsDAG::ActionType::FUNCTION || !key_node->function_base)
-        return;
+        return false;
 
     const auto & function_name = key_node->function_base->getName();
     if (function_name != "rand" && function_name != "rand64")
-        return;
+        return false;
 
     WhichDataType which(key_node->result_type);
     if (!which.isUInt32() && !which.isUInt64())
-        return;
+        return false;
 
     /// Limited samples generate order statistics with floating-point arithmetic, which cannot preserve all
     /// observable bits of `rand64`. Keep the original keys and sorting until an integer-accurate generator is available.
     if (limit && which.isUInt64())
-        return;
+        return false;
 
     auto shuffle = std::make_unique<ShuffleStep>(
         sorting->getInputHeaders().front(),
@@ -109,6 +110,7 @@ void useShuffleForOrderByRand(QueryPlan::Node & node)
         sort_settings.max_block_size);
     shuffle->setStepDescription("Shuffle for ORDER BY rand()");
     node.step = std::move(shuffle);
+    return true;
 }
 
 }

@@ -551,22 +551,23 @@ PrewhereInfoPtr buildTopKDynamicFilterPrewhere(const PrewhereInfoPtr & existing_
     return prewhere_info;
 }
 
-void installTopKDynamicFilter(QueryPlan::Node & node, QueryPlan::Nodes & nodes)
+/// Returns whether the filter was installed into the `PREWHERE` of the read; clearing the pending mark alone does not count.
+bool installTopKDynamicFilter(QueryPlan::Node & node, QueryPlan::Nodes & nodes)
 {
     if (node.children.size() != 1)
-        return;
+        return false;
 
     auto * child_node = node.children.front();
     auto * read_from_mergetree_step = typeid_cast<ReadFromMergeTree *>(child_node->step.get());
     if (!read_from_mergetree_step || !read_from_mergetree_step->hasPendingTopKDynamicFilter())
-        return;
+        return false;
 
     /// Reading in order makes the filter reject every later row, so the LIMIT cannot stop the read early.
     /// The stamp stays: it still salts the query condition cache key and selects the skip-index marks.
     if (read_from_mergetree_step->getInputOrder())
     {
         read_from_mergetree_step->clearPendingTopKDynamicFilter();
-        return;
+        return false;
     }
 
     const auto & top_k_filter_info = *read_from_mergetree_step->getTopKFilterInfo();
@@ -575,13 +576,13 @@ void installTopKDynamicFilter(QueryPlan::Node & node, QueryPlan::Nodes & nodes)
     /// A projection read inherits the stamp but reads a stored `_part_offset` as `_parent_part_offset`.
     const auto & read_columns = read_from_mergetree_step->getAllColumnNames();
     if (std::ranges::find(read_columns, top_k_filter_info.column_name) == read_columns.end())
-        return;
+        return false;
 
     auto initial_header = read_from_mergetree_step->getOutputHeader();
 
     auto prewhere_info = buildTopKDynamicFilterPrewhereForRead(read_from_mergetree_step->getPrewhereInfo(), top_k_filter_info, *initial_header);
     if (!prewhere_info)
-        return;
+        return false;
 
     read_from_mergetree_step->updatePrewhereInfo(prewhere_info);
     auto updated_header = read_from_mergetree_step->getOutputHeader();
@@ -599,6 +600,8 @@ void installTopKDynamicFilter(QueryPlan::Node & node, QueryPlan::Nodes & nodes)
         converting_node.children.push_back(child_node);
         node.children.front() = &converting_node;
     }
+
+    return true;
 }
 
 }

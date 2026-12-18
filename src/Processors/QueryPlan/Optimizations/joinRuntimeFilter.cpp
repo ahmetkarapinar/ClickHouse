@@ -289,8 +289,16 @@ static size_t countHashTableKeys(const JoinStepLogical & join_step)
     return count;
 }
 
-bool tryAddJoinRuntimeFilter(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
+bool tryAddJoinRuntimeFilter(
+    QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings, bool * changed)
 {
+    /// The join keys can be moved into expressions below the join and the filter still not be added.
+    auto mark_changed = [changed]
+    {
+        if (changed)
+            *changed = true;
+    };
+
     /// Is this a join step?
     auto * join_step = typeid_cast<JoinStepLogical *>(node.step.get());
     if (!join_step)
@@ -484,9 +492,17 @@ bool tryAddJoinRuntimeFilter(QueryPlan::Node & node, QueryPlan::Nodes & nodes, c
             join_keys_probe_side = std::ranges::to<ColumnsWithTypeAndName>(key_dags->first.keys | std::views::transform(get_node_column_with_type_and_name));
             join_keys_build_side = std::ranges::to<ColumnsWithTypeAndName>(key_dags->second.keys | std::views::transform(get_node_column_with_type_and_name));
             if (!isPassthroughActions(key_dags->first.actions_dag))
-                makeExpressionNodeOnTopOf(*apply_filter_node, std::move(key_dags->first.actions_dag), nodes, makeDescription("Calculate left join keys"));
+            {
+                makeExpressionNodeOnTopOf(
+                    *apply_filter_node, std::move(key_dags->first.actions_dag), nodes, makeDescription("Calculate left join keys"));
+                mark_changed();
+            }
             if (!isPassthroughActions(key_dags->second.actions_dag))
-                makeExpressionNodeOnTopOf(*build_filter_node, std::move(key_dags->second.actions_dag), nodes, makeDescription("Calculate right join keys"));
+            {
+                makeExpressionNodeOnTopOf(
+                    *build_filter_node, std::move(key_dags->second.actions_dag), nodes, makeDescription("Calculate right join keys"));
+                mark_changed();
+            }
         }
     }
 
@@ -698,33 +714,51 @@ bool tryAddJoinRuntimeFilter(QueryPlan::Node & node, QueryPlan::Nodes & nodes, c
     /// which match saves that. A `LEFT ANTI` filter passes the misses.
     if (!check_left_does_not_contain)
         join_step->setRuntimeFilterKeepsMatchingRows();
+    mark_changed();
     return true;
 }
 
 namespace
 {
 
-void collectAppliedJoinRuntimeFiltersImpl(const Stack & stack, const NameSet * delivered_filter_ids)
+/// Returns whether a runtime filter that the read did not have yet was registered on it.
+bool collectAppliedJoinRuntimeFiltersImpl(const Stack & stack, const NameSet * delivered_filter_ids)
 {
     const auto & frame = stack.back();
 
     auto * read_step = typeid_cast<ReadFromMergeTree *>(frame.node->step.get());
     auto * object_storage_read_step = typeid_cast<ReadFromObjectStorageStep *>(frame.node->step.get());
     if (!read_step && !object_storage_read_step)
-        return;
+        return false;
 
     /// The index must not skip the rows that a stateful function sees before the filter.
     if (hasRowDependentFilters(*static_cast<const SourceStepWithFilterBase *>(frame.node->step.get())))
-        return;
+        return false;
 
-    auto register_filter = [delivered_filter_ids, read_step, object_storage_read_step](const RuntimeFilterIndexAnalysisDescriptor & descr)
+    /// Whether a registration added a filter that was not registered on the read before.
+    bool changed = false;
+    auto track_registration = [&changed](const auto & registered, const String & filter_id, auto && add)
+    {
+        const bool is_new = std::ranges::none_of(registered, [&](const auto & d) { return d.filter_id == filter_id; });
+        const size_t count_before = registered.size();
+        add();
+        if (is_new && registered.size() > count_before)
+            changed = true;
+    };
+
+    auto register_filter = [delivered_filter_ids, read_step, object_storage_read_step, &track_registration](
+                               const RuntimeFilterIndexAnalysisDescriptor & descr)
     {
         if (delivered_filter_ids && !delivered_filter_ids->contains(descr.filter_id))
             return;
         if (read_step)
-            read_step->addJoinRuntimeFilterIndexAnalysisOnDataRead(descr);
+            track_registration(
+                read_step->getJoinRuntimeFiltersForIndexAnalysis(), descr.filter_id,
+                [&] { read_step->addJoinRuntimeFilterIndexAnalysisOnDataRead(descr); });
         else if (object_storage_read_step && descr.tryGetKeyColumn())
-            object_storage_read_step->addJoinRuntimeFilterIndexAnalysisOnDataRead(descr);
+            track_registration(
+                object_storage_read_step->getJoinRuntimeFiltersForFilePruning(), descr.filter_id,
+                [&] { object_storage_read_step->addJoinRuntimeFilterIndexAnalysisOnDataRead(descr); });
     };
 
     if (delivered_filter_ids)
@@ -765,13 +799,15 @@ void collectAppliedJoinRuntimeFiltersImpl(const Stack & stack, const NameSet * d
         else
             break;
     }
+
+    return changed;
 }
 
 }
 
-void collectAppliedJoinRuntimeFilters(const Stack & stack)
+bool collectAppliedJoinRuntimeFilters(const Stack & stack)
 {
-    collectAppliedJoinRuntimeFiltersImpl(stack, nullptr);
+    return collectAppliedJoinRuntimeFiltersImpl(stack, nullptr);
 }
 
 void collectDeliveredJoinRuntimeFilters(QueryPlan::Node & root, const NameSet & delivered_filter_ids)
