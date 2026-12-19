@@ -1091,20 +1091,19 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     if (stopped_at_limit)
         return;
 
-    /// After the first pass, `EXPLAIN PLAN optimizations = N` counts the rest in `budget`, which is only for this plan. The
-    /// sub-plans optimized below get the settings, so they are optimized fully: some of them run during the optimization,
-    /// e.g. a set built for the index analysis runs the plan of the CTE it reads.
-    QueryPlanOptimizations::OptimizationBudget budget;
+    /// After the first pass, `EXPLAIN PLAN optimizations = N` counts the rest in `optimizations_limit`, which is only for this
+    /// plan. The sub-plans optimized below get the settings, so they are optimized fully: some of them run during the
+    /// optimization, e.g. a set built for the index analysis runs the plan of the CTE it reads.
+    QueryPlanOptimizations::OptimizationsLimit optimizations_limit;
     if (effective_settings.stop_at_optimizations_limit)
     {
-        /// The first pass stops at the limit, so it never exceeds it.
-        chassert(applied_optimizations <= effective_settings.max_optimizations_to_apply);
-        budget.left = effective_settings.max_optimizations_to_apply - applied_optimizations;
+        optimizations_limit.limit = effective_settings.max_optimizations_to_apply;
+        optimizations_limit.applied = applied_optimizations;
         effective_settings.stop_at_optimizations_limit = false;
         effective_settings.max_optimizations_to_apply = 0;
     }
 
-    if (QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this, budget))
+    if (QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this, optimizations_limit))
         return;
 
     /// Defer set/CTE expansion: a distributed plan builds the sets on the initiator and ships
@@ -1124,15 +1123,15 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     /// materializes the CTEs that were not already materialized inplace.
     if (effective_settings.build_sets)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return;
-        budget.consume(QueryPlanOptimizations::addStepsToBuildSets(effective_settings, *this, *root, nodes));
+        optimizations_limit.countIfApplied(QueryPlanOptimizations::addStepsToBuildSets(effective_settings, *this, *root, nodes));
     }
     if (effective_settings.materialize_ctes)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return;
-        budget.consume(QueryPlanOptimizations::resolveMaterializingCTEs(effective_settings, *this, *root, nodes));
+        optimizations_limit.countIfApplied(QueryPlanOptimizations::resolveMaterializingCTEs(effective_settings, *this, *root, nodes));
     }
 }
 

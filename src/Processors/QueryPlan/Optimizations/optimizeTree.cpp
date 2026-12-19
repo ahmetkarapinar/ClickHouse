@@ -320,15 +320,15 @@ bool applyParallelReplicas(
 /// lost by skipping: every worker re-optimizes its fragment with `make_distributed_plan = 0` and
 /// applies these passes to its own part of the plan.
 ///
-/// `EXPLAIN PLAN optimizations = N` counts each block below that changed the plan as one optimization in `budget`, as the
-/// first pass counts each rewrite that changed it. A change counts whether `EXPLAIN PLAN` prints it or not. The blocks
-/// that only set the keys of the caches change nothing that runs, so they are not counted.
+/// `EXPLAIN PLAN optimizations = N` counts each block below that changed the plan as one optimization in
+/// `optimizations_limit`, as the first pass counts each rewrite that changed it. A change counts whether `EXPLAIN PLAN`
+/// prints it or not. The blocks that only set the keys of the caches change nothing that runs, so they are not counted.
 bool optimizeTreeSecondPass(
     const QueryPlanOptimizationSettings & optimization_settings,
     QueryPlan::Node & root,
     QueryPlan::Nodes & nodes,
     QueryPlan & query_plan,
-    OptimizationBudget & budget)
+    OptimizationsLimit & optimizations_limit)
 {
     const size_t max_optimizations_to_apply = optimization_settings.max_optimizations_to_apply;
     UnorderedSetWithMemoryTracking<String> applied_projection_names;
@@ -377,19 +377,19 @@ bool optimizeTreeSecondPass(
     };
 
     /// Before the join reordering and index analysis below, which read the join kinds it rewrites.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     {
         const bool converted = convertOuterJoinToInnerJoinTransitively(optimization_settings, root);
         if (converted)
             rerun_filter_push_down(/*rewrite_regardless_of_settings=*/false);
-        budget.consume(converted);
+        optimizations_limit.countIfApplied(converted);
     }
 
     /// Before index analysis, so the copied conjuncts take part in it, and before the runtime
     /// filters, which would hide the source filters
     bool predicates_were_propagated = false;
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     if (optimization_settings.propagate_predicate_across_join && optimization_settings.query_plan_optimize_primary_key)
     {
@@ -398,9 +398,9 @@ bool optimizeTreeSecondPass(
             predicates_were_propagated |= tryPropagatePredicateAcrossEquiJoin(&frame_node, nodes, extra_settings) > 0;
         });
     }
-    budget.consume(predicates_were_propagated);
+    optimizations_limit.countIfApplied(predicates_were_propagated);
 
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool index_analysis_changed = false;
 
@@ -437,11 +437,11 @@ bool optimizeTreeSecondPass(
 
         stack.pop_back();
     }
-    budget.consume(index_analysis_changed);
+    optimizations_limit.countIfApplied(index_analysis_changed);
 
     if (!optimization_settings.correlated_subqueries_use_in_memory_buffer)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool references_changed = false;
 
@@ -476,7 +476,7 @@ bool optimizeTreeSecondPass(
             root = QueryPlan::Node{std::move(step), {child}};
             references_changed = true;
         }
-        budget.consume(references_changed);
+        optimizations_limit.countIfApplied(references_changed);
     }
 
     /// Compute aggregation hash-table preallocation keys here, BEFORE join runtime filters are added
@@ -490,7 +490,7 @@ bool optimizeTreeSecondPass(
     /// Join runtime filters are registered and found in the lookup of the thread's query context, so they need a query.
     const bool add_join_runtime_filters = optimization_settings.enable_join_runtime_filters && CurrentThread::tryGetQueryContext();
     bool join_runtime_filters_were_added = false;
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool joins_changed = false;
     traverseQueryPlan(stack, root,
@@ -509,35 +509,35 @@ bool optimizeTreeSecondPass(
             if (add_join_runtime_filters)
                 join_runtime_filters_were_added |= tryAddJoinRuntimeFilter(frame_node, nodes, optimization_settings, &joins_changed);
         });
-    budget.consume(joins_changed || join_runtime_filters_were_added);
+    optimizations_limit.countIfApplied(joins_changed || join_runtime_filters_were_added);
 
     /// Only a reference turns a `CommonSubplanStep` into a step that can be executed, so one whose references
     /// were all removed by an optimization, such as an unused join with a decorrelated subquery, is still here.
     if (optimization_settings.correlated_subqueries_use_in_memory_buffer)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool unused_subplans_removed = false;
         traverseQueryPlan(stack, root, [&](auto & frame_node) { unused_subplans_removed |= optimizeUnusedCommonSubplans(frame_node); });
-        budget.consume(unused_subplans_removed);
+        optimizations_limit.countIfApplied(unused_subplans_removed);
     }
 
     /// `JoinStepLogical::preCalculateKeys` computes an expression key below the join, after which the join no longer
     /// reads the columns the key was computed from. Prune them, or the join carries them as payload.
     if (join_runtime_filters_were_added && optimization_settings.remove_unused_columns)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(removeUnusedColumns(root, RemoveUnusedColumnsMode::Global) != 0);
+        optimizations_limit.countIfApplied(removeUnusedColumns(root, RemoveUnusedColumnsMode::Global) != 0);
     }
 
     /// A new filter node has to be pushed down. Runtime filters are re-merged unconditionally as
     /// before; a copied predicate alone is no reason to run a rewrite the user turned off
     if (join_runtime_filters_were_added || predicates_were_propagated)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(rerun_filter_push_down(/*rewrite_regardless_of_settings=*/join_runtime_filters_were_added));
+        optimizations_limit.countIfApplied(rerun_filter_push_down(/*rewrite_regardless_of_settings=*/join_runtime_filters_were_added));
 
         /// After the __applyFilter conjuncts settled, register them on the reading steps
         /// (both the read-time index analysis and seal-gated reading consume them).
@@ -545,11 +545,11 @@ bool optimizeTreeSecondPass(
             && (optimization_settings.enable_join_runtime_filters_index_analysis
                 || optimization_settings.join_seal_gated_reading))
         {
-            if (budget.isExhausted())
+            if (optimizations_limit.isReached())
                 return true;
             bool registered = false;
             traverseQueryPlan(stack, root, [&](auto &) { registered |= collectAppliedJoinRuntimeFilters(stack); });
-            budget.consume(registered);
+            optimizations_limit.countIfApplied(registered);
         }
     }
 
@@ -589,14 +589,14 @@ bool optimizeTreeSecondPass(
     /// alone (with `make_distributed_plan = 0`) keeps the normal single-node optimizer.
     const bool cascades_active = make_distributed_plan && optimization_settings.enable_cascades_optimizer;
 
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
-    budget.consume(applyParallelReplicas(query_plan, nodes, optimization_settings, extra_settings));
+    optimizations_limit.countIfApplied(applyParallelReplicas(query_plan, nodes, optimization_settings, extra_settings));
 
     /// The text index rewrite of the filters of the reads, which the results depend on, and the direct read, whose index read
     /// tasks cannot be serialized. A read shipped by `applyParallelReplicas` is not in the plan anymore: each replica rewrites
     /// its filters when it optimizes the plan fragment.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool text_index_changed = false;
     traverseQueryPlan(stack, root,
@@ -610,13 +610,13 @@ bool optimizeTreeSecondPass(
                 optimization_settings.find_single_node_read,
                 extra_settings);
         });
-    budget.consume(text_index_changed);
+    optimizations_limit.countIfApplied(text_index_changed);
 
     /// Do PREWHERE optimization after all possible filters including JOIN runtime filters were pushed down, and after the
     /// text index rewrite, which changes the filters. A shipped read gets its PREWHERE on the replicas.
     if (optimization_settings.optimize_prewhere)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool prewhere_changed = false;
         VectorWithMemoryTracking<QueryPlan::Node *> filters_above_final;
@@ -636,7 +636,7 @@ bool optimizeTreeSecondPass(
         if (optimization_settings.split_filter)
             for (auto * node : filters_above_final)
                 prewhere_changed |= trySplitFilter(node, nodes, extra_settings) != 0;
-        budget.consume(prewhere_changed);
+        optimizations_limit.countIfApplied(prewhere_changed);
     }
 
     /// Lazy materialization for plans with joins works on the join expressions, so it runs while the joins
@@ -649,7 +649,7 @@ bool optimizeTreeSecondPass(
     if (optimization_settings.optimize_lazy_materialization && optimization_settings.lazy_materialization_for_join
         && !optimization_settings.enable_parallel_replicas && !optimization_settings.make_distributed_plan)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         chassert(stack.empty());
         stack.push_back({.node = &root});
@@ -675,10 +675,10 @@ bool optimizeTreeSecondPass(
 
             stack.pop_back();
         }
-        budget.consume(lazy_materialization_applied);
+        optimizations_limit.countIfApplied(lazy_materialization_applied);
     }
 
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool order_or_distribution_changed = false;
     traverseQueryPlan(stack, root,
@@ -701,12 +701,12 @@ bool optimizeTreeSecondPass(
                 order_or_distribution_changed |= tryMakeDistributedRead(frame_node, nodes, optimization_settings);
             }
         });
-    budget.consume(order_or_distribution_changed);
+    optimizations_limit.countIfApplied(order_or_distribution_changed);
 
     /// Distributed joins now live inside fragments and are converted by each fragment's own
     /// re-optimization. Convert the joins left in the outer plan (non-distributed kinds, or all of them
     /// when nothing was distributed).
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool joins_converted = false;
     traverseQueryPlan(stack, root,
@@ -716,19 +716,19 @@ bool optimizeTreeSecondPass(
             joins_converted |= convertLogicalJoinToPhysical(frame_node, nodes, optimization_settings);
             joins_converted |= skipDeduplicationAfterSetOperationJoin(frame_node);
         });
-    budget.consume(joins_converted);
+    optimizations_limit.countIfApplied(joins_converted);
 
     /// the conversion makes the pre-join expressions, also without plan optimizations
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
-    budget.consume(lowerArrayJoinFunctions(root, nodes, extra_settings));
+    optimizations_limit.countIfApplied(lowerArrayJoinFunctions(root, nodes, extra_settings));
 
     /// The runtime filters were pushed down while the joins were logical, so merge what the conversion
     /// added around the joins, as that push-down did when the joins were converted before it. With the
     /// same `extra_settings`: a default-constructed one truncates the description of a merged step.
     if (join_runtime_filters_were_added)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool merged = false;
         traverseQueryPlan(stack, root,
@@ -737,7 +737,7 @@ bool optimizeTreeSecondPass(
                 while (tryMergeExpressions(&frame_node, nodes, extra_settings) + tryMergeFilters(&frame_node, nodes, extra_settings))
                     merged = true;
             });
-        budget.consume(merged);
+        optimizations_limit.countIfApplied(merged);
     }
 
     /// The pass only recognizes physical `JoinStep`, so this is the first point where lazy column indexing
@@ -745,7 +745,7 @@ bool optimizeTreeSecondPass(
     /// the replica.
     if (optimization_settings.min_columns_for_join_lazy_indexing != 0)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool lazy_indexing_enabled = false;
         traverseQueryPlan(stack, root,
@@ -753,7 +753,7 @@ bool optimizeTreeSecondPass(
             {
                 lazy_indexing_enabled |= optimizeJoinLazyIndexing(frame_node, nodes, optimization_settings);
             });
-        budget.consume(lazy_indexing_enabled);
+        optimizations_limit.countIfApplied(lazy_indexing_enabled);
     }
 
     /// Run Cascades optimizer after all push down and join order optimizations.
@@ -762,16 +762,16 @@ bool optimizeTreeSecondPass(
     /// partial aggregation states reaching consumers unmerged).
     if (make_distributed_plan && optimization_settings.enable_cascades_optimizer)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         checkCascadesSupported(root);
         CascadesOptimizer cascades_optimizer(query_plan, optimization_settings);
         cascades_optimizer.optimize();
         /// It does not report whether it changed the plan; it always builds the plan anew.
-        budget.consume(true);
+        optimizations_limit.countIfApplied(true);
     }
 
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool projections_changed = false;
     stack.push_back({.node = &root});
@@ -850,9 +850,9 @@ bool optimizeTreeSecondPass(
 
         stack.pop_back();
     }
-    budget.consume(projections_changed);
+    optimizations_limit.countIfApplied(projections_changed);
 
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool in_order_changed = false;
     traverseQueryPlan(stack, root,
@@ -895,11 +895,11 @@ bool optimizeTreeSecondPass(
             if (optimization_settings.push_limit_by_into_sort)
                 in_order_changed |= pushLimitByIntoSort(stack, optimization_settings.push_down_limit_below_limit_by);
         });
-    budget.consume(in_order_changed);
+    optimizations_limit.countIfApplied(in_order_changed);
 
     /// After PREWHERE promotion, projection replacement and the read-in-order decision: each changes the
     /// PREWHERE the TopK filter joins, or whether it is added.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool top_k_filter_installed = false;
     traverseQueryPlan(stack, root,
@@ -907,12 +907,12 @@ bool optimizeTreeSecondPass(
         {
             top_k_filter_installed |= installTopKDynamicFilter(frame_node, nodes);
         });
-    budget.consume(top_k_filter_installed);
+    optimizations_limit.countIfApplied(top_k_filter_installed);
 
     /// Find ReadFromLocalParallelReplicaStep and replace with optimized local plan.
     /// Place it after projection optimization to avoid executing projection optimization twice in the local plan,
     /// Which would cause an exception when force_use_projection is enabled.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool read_from_local_parallel_replica_plan = false;
     bool sub_plans_inlined = false;
@@ -1023,14 +1023,14 @@ bool optimizeTreeSecondPass(
     }
     if (read_from_local_parallel_replica_plan && optimization_settings.remove_redundant_sorting)
         tryRemoveRedundantSorting(&root);
-    budget.consume(sub_plans_inlined);
+    optimizations_limit.countIfApplied(sub_plans_inlined);
 
     /// Optimize exchanges
     if (optimization_settings.make_distributed_plan && optimization_settings.distributed_plan_optimize_exchanges)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(optimizeExchanges(root, optimization_settings));
+        optimizations_limit.countIfApplied(optimizeExchanges(root, optimization_settings));
     }
 
     /// Force set-operation branches to expose full columns so they agree after a fragment is serialized
@@ -1042,9 +1042,9 @@ bool optimizeTreeSecondPass(
     /// breaks the equal-headers invariant across the children of `ReadFromMerge`.
     if (optimization_settings.make_distributed_plan && planContainsLogicalExchange(root))
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(materializeConstantsForSetOperationBranches(root, nodes));
+        optimizations_limit.countIfApplied(materializeConstantsForSetOperationBranches(root, nodes));
     }
 
     /// Vector search first pass optimization sets up everything for vector index usage.
@@ -1052,7 +1052,7 @@ bool optimizeTreeSecondPass(
     /// or by filtering rescoring queries to vector-index candidate rows.
     if (optimization_settings.try_use_vector_search)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool vector_search_changed = false;
         chassert(stack.empty());
@@ -1080,7 +1080,7 @@ bool optimizeTreeSecondPass(
         }
         while (!stack.empty()) /// Vector search only for 1 substree with ORDER BY..LIMIT
             stack.pop_back();
-        budget.consume(vector_search_changed);
+        optimizations_limit.countIfApplied(vector_search_changed);
     }
 
     /// Quantized-codes brute-force vector search: for tables without a vector similarity index but with a vector column
@@ -1089,7 +1089,7 @@ bool optimizeTreeSecondPass(
     /// heavy vector column on the inner shortlist.
     if (optimization_settings.try_use_vector_search)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool quantized_codes_used = false;
         chassert(stack.empty());
@@ -1119,14 +1119,14 @@ bool optimizeTreeSecondPass(
         }
         while (!stack.empty())
             stack.pop_back();
-        budget.consume(quantized_codes_used);
+        optimizations_limit.countIfApplied(quantized_codes_used);
     }
 
     /// projection optimizations can introduce additional reading step
     /// so, applying lazy materialization after it, since it's dependent on reading step
     if ((optimization_settings.optimize_lazy_materialization || optimization_settings.optimize_lazy_final) && !optimization_settings.make_distributed_plan)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool lazy_reading_changed = false;
         chassert(stack.empty());
@@ -1184,7 +1184,7 @@ bool optimizeTreeSecondPass(
 
             stack.pop_back();
         }
-        budget.consume(lazy_reading_changed);
+        optimizations_limit.countIfApplied(lazy_reading_changed);
     }
 
     /// The passes after the merge of the expressions leave adjacent expressions: PREWHERE puts one in the place of a filter
@@ -1194,7 +1194,7 @@ bool optimizeTreeSecondPass(
     /// of one step per mutation: merged, the chain would be one DAG as deep as the number of mutations.
     if (optimization_settings.optimize_plan && optimization_settings.merge_expressions)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool merged = false;
         traverseQueryPlan(stack, root, NoOp{},
@@ -1204,7 +1204,7 @@ bool optimizeTreeSecondPass(
                     while (tryMergeExpressions(&frame_node, nodes, extra_settings))
                         merged = true;
             });
-        budget.consume(merged);
+        optimizations_limit.countIfApplied(merged);
     }
 
     /// The merges above rebuild `FilterStep`s and drop the QCC key, so re-walk to set it again
@@ -1255,59 +1255,59 @@ bool optimizeTreeSecondPass(
     /// Before `applyOrder`: a window sorting read by layers keeps one stream per layer, which it may advertise.
     if (optimization_settings.read_in_order && !make_distributed_plan)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(optimizeWindowByLayers(root));
+        optimizations_limit.countIfApplied(optimizeWindowByLayers(root));
     }
 
     /// Trying to reuse sorting property for other steps.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
-    budget.consume(applyOrder(optimization_settings, root));
+    optimizations_limit.countIfApplied(applyOrder(optimization_settings, root));
 
     /// Push LIMIT into aggregation-in-order when ORDER BY matches GROUP BY.
     /// Must run after applyOrder, which converts SortingStep to FinishSorting.
     if (optimization_settings.optimize_aggregation_in_order_limit)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(optimizeLimitForAggregationInOrder(root));
+        optimizations_limit.countIfApplied(optimizeLimitForAggregationInOrder(root));
     }
 
     /// Propagate stream disjointness so that DISTINCT / LIMIT BY / GROUP BY can skip merging streams.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
-    budget.consume(applyStreamDisjointness(optimization_settings, root));
+    optimizations_limit.countIfApplied(applyStreamDisjointness(optimization_settings, root));
 
     /// Before the sharding, which splits all inputs of the multiway join by the same ranges.
     if (optimization_settings.query_plan_join_multiway_merge && !optimization_settings.make_distributed_plan)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(optimizeMultiwayMergeJoin(root));
+        optimizations_limit.countIfApplied(optimizeMultiwayMergeJoin(root));
     }
 
     if (optimization_settings.query_plan_join_shard_by_pk_ranges)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(optimizeJoinByShards(root));
+        optimizations_limit.countIfApplied(optimizeJoinByShards(root));
     }
 
     /// After `optimizeJoinByShards`, which claims its reads first.
     if (optimization_settings.query_plan_join_shard_by_partitions)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(optimizeJoinByPartitions(root));
+        optimizations_limit.countIfApplied(optimizeJoinByPartitions(root));
     }
     /// Runs after the filters were pushed down into the reading steps: the mark is detected
     /// from the `__applyFilter` conjunct of the reading step's own filter.
     if (optimization_settings.join_seal_gated_reading)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(markSealGatedReading(root));
+        optimizations_limit.countIfApplied(markSealGatedReading(root));
     }
 
     /// Shard `parallel_full_sorting_merge` joins by the hash of the join keys. The `join_algorithm`
@@ -1324,17 +1324,17 @@ bool optimizeTreeSecondPass(
     /// distributed plans are re-optimized with `make_distributed_plan = false` and still get sharded.
     if (!optimization_settings.make_distributed_plan)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
-        budget.consume(optimizeParallelFullSortingMergeJoin(root, optimization_settings.max_threads));
+        optimizations_limit.countIfApplied(optimizeParallelFullSortingMergeJoin(root, optimization_settings.max_threads));
     }
 
     /// After every pass that converts a full sorting or gives it partitions.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
     bool spreading_disabled = false;
     traverseQueryPlan(stack, root, [&](auto & frame_node) { spreading_disabled |= disableSpreadingSmallReadUnderFullSorting(frame_node); });
-    budget.consume(spreading_disabled);
+    optimizations_limit.countIfApplied(spreading_disabled);
 
     /// Run after every optimization that can rewrite aggregation, sorting, projections,
     /// distributed fragments, or parallel replicas. This placement makes the pass a pure
@@ -1342,64 +1342,64 @@ bool optimizeTreeSecondPass(
     /// Automatic parallel replicas runs later, but replaces the whole plan by one optimized on its own.
     if (optimization_settings.enable_group_by_top_k_optimization)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool top_k_applied = false;
         if (optimization_settings.distributed_group_by_top_k)
             top_k_applied |= applyGroupByTopKOfInitiator(root, nodes, optimization_settings.distributed_group_by_top_k, extra_settings);
         traverseQueryPlan(
             stack, root, [&](auto & frame_node) { tryOptimizeGroupByTopK(&frame_node, nodes, extra_settings, &top_k_applied); });
-        budget.consume(top_k_applied);
+        optimizations_limit.countIfApplied(top_k_applied);
     }
 
     /// Runs behind every rewrite of the HAVING filter it reads, and behind the pass above, whose `top_k` it refuses.
     if (optimization_settings.aggregation_having_prefilter)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool prefilter_pushed = false;
         traverseQueryPlan(
             stack,
             root,
             [&](auto & frame_node) { tryPushHavingPrefilterIntoAggregation(&frame_node, nodes, extra_settings, &prefilter_pushed); });
-        budget.consume(prefilter_pushed);
+        optimizations_limit.countIfApplied(prefilter_pushed);
     }
 
     /// After every pass that changes the plan, so that the plan it measures and switches is the settled one.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
-    budget.consume(considerEnablingParallelReplicas(optimization_settings, root, query_plan));
+    optimizations_limit.countIfApplied(considerEnablingParallelReplicas(optimization_settings, root, query_plan));
 
     /// After every optimization that can replace the reading step: the aggregation relies on the layers of the read.
     if (optimization_settings.aggregation_in_order && !optimization_settings.make_distributed_plan)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool layers_changed = false;
         traverseQueryPlan(stack, root, [&](auto & frame_node) { layers_changed |= optimizeAggregationInOrderLayers(frame_node); });
-        budget.consume(layers_changed);
+        optimizations_limit.countIfApplied(layers_changed);
     }
 
     /// Run after every optimization that works with `SortingStep`, so that it only changes how the sorting is executed.
     /// Keep `SortingStep` while building distributed fragments; replace it only when optimizing a local executable plan.
     if (optimization_settings.use_shuffle_for_order_by_rand && !optimization_settings.make_distributed_plan)
     {
-        if (budget.isExhausted())
+        if (optimizations_limit.isReached())
             return true;
         bool shuffle_used = false;
         traverseQueryPlan(stack, root, [&](auto & frame_node) { shuffle_used |= useShuffleForOrderByRand(frame_node); });
-        budget.consume(shuffle_used);
+        optimizations_limit.countIfApplied(shuffle_used);
     }
 
     /// After every pass that merges, splits or moves expression steps.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
-    budget.consume(disableCompilationOverAtMostOneRow(root));
+    optimizations_limit.countIfApplied(disableCompilationOverAtMostOneRow(root));
 
     /// Last: it reads the final consumers of every remote read.
-    if (budget.isExhausted())
+    if (optimizations_limit.isReached())
         return true;
-    budget.consume(allowReadingShardsFromSeveralReplicas(root));
+    optimizations_limit.countIfApplied(allowReadingShardsFromSeveralReplicas(root));
     return false;
 }
 

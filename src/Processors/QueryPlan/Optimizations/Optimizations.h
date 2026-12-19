@@ -38,32 +38,35 @@ bool optimizeTreeFirstPass(
     const QueryPlan & query_plan,
     size_t & applied_optimizations);
 
-/// How many more optimizations `EXPLAIN PLAN optimizations = N` allows after the first pass of the explained plan. Each block
-/// of the second pass that changed the plan counts as one, as do building the sets and resolving the materialized CTEs.
-/// Not limited without the option.
-struct OptimizationBudget
+/// The limit of optimizations of `EXPLAIN PLAN optimizations = N` for the blocks after the first pass of the explained plan.
+/// Each block of the second pass that changed the plan counts as one optimization, as do building the sets and resolving
+/// the materialized CTEs.
+struct OptimizationsLimit
 {
-    std::optional<size_t> left;
+    /// Empty without the option: no limit.
+    std::optional<size_t> limit;
+    /// The optimizations applied so far, the first pass included.
+    size_t applied = 0;
 
-    /// Whether the next block must not run.
-    [[nodiscard]] bool isExhausted() const { return left && *left == 0; }
+    /// Whether the limit is reached, checked before each block, as the first pass checks before each optimization.
+    [[nodiscard]] bool isReached() const { return limit && applied >= *limit; }
 
     /// Counts a block that changed the plan.
-    void consume(bool applied)
+    void countIfApplied(bool changed)
     {
-        if (left && applied)
-            --*left;
+        if (changed)
+            ++applied;
     }
 };
 
 /// Second pass is used to apply read-in-order and attach a predicate to PK.
-/// Returns true if `budget` stopped it before one of its blocks.
+/// Returns true if `optimizations_limit` stopped it before one of its blocks.
 bool optimizeTreeSecondPass(
     const QueryPlanOptimizationSettings & optimization_settings,
     QueryPlan::Node & root,
     QueryPlan::Nodes & nodes,
     QueryPlan & query_plan,
-    OptimizationBudget & budget);
+    OptimizationsLimit & optimizations_limit);
 /// Third pass is used to apply filters such as key conditions and skip indexes to the storages that support them.
 /// After that it add CreateSetsStep for the subqueries that has not be used in the filters.
 /// Returns whether it changed the plan.
