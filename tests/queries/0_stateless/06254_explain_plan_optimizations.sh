@@ -80,6 +80,14 @@ SELECT count() > 0 FROM (EXPLAIN optimizations = 1000 SELECT k FROM t_explain_pl
 SELECT count() > 0 FROM (EXPLAIN optimizations = 1000 SELECT k FROM t_explain_plan_optimizations
     WHERE k = (SELECT max(a.number) FROM numbers(3) AS a INNER JOIN numbers(3) AS b ON a.number = b.number WHERE b.number > 0)
     SETTINGS query_plan_max_optimizations_to_apply = 1);
+SELECT '-- and also over the setting written in a subquery';
+SELECT count() > 0 FROM (EXPLAIN optimizations = 1000 SELECT k FROM t_explain_plan_optimizations
+    WHERE k = (SELECT max(a.number) FROM numbers(3) AS a INNER JOIN numbers(3) AS b ON a.number = b.number WHERE b.number > 0
+        SETTINGS query_plan_max_optimizations_to_apply = 1));
+SELECT count() > 0 FROM (EXPLAIN optimizations = 1000 SELECT k FROM t_explain_plan_optimizations
+    WHERE k IN (SELECT a.number FROM numbers(3) AS a INNER JOIN numbers(3) AS b ON a.number = b.number WHERE b.number > 0
+        SETTINGS query_plan_max_optimizations_to_apply = 1)
+    SETTINGS use_index_for_in_with_subqueries = 1);
 EOF
 
 # The plans of every N up to this bound; a query must need fewer optimizations.

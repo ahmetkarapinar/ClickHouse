@@ -1313,15 +1313,16 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
 
             {
                 /// The option overrides `query_plan_max_optimizations_to_apply` also for the sub-plans that take their settings from the
-                /// context, such as a set built for the index analysis or a scalar subquery. The setting is also removed from the
-                /// top-level `SETTINGS` of the query, which `QueryTreeBuilder` would apply again to the context of the query node.
+                /// context, such as a set built for the index analysis or a scalar subquery. The setting is also removed from every
+                /// `SETTINGS` clause of the query, subqueries included, which `QueryTreeBuilder` would apply again to the context of
+                /// their query nodes.
                 ASTPtr explained_query = ast.getExplainedQuery();
                 ContextPtr interpreter_context = query_context;
                 if (settings.optimizations > 0)
                 {
                     static constexpr std::array settings_overridden{std::string_view{"query_plan_max_optimizations_to_apply"}};
                     explained_query = explained_query->clone();
-                    removeSettingsFromQueryTopLevel(explained_query, settings_overridden);
+                    removeSettingsFromQuery(explained_query, settings_overridden);
                     auto context_without_limit = Context::createCopy(query_context);
                     context_without_limit->setSetting("query_plan_max_optimizations_to_apply", UInt64(0));
                     interpreter_context = std::move(context_without_limit);
