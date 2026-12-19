@@ -472,6 +472,11 @@ void optimizeTreeSecondPass(
         optimizations_limit.countIfApplied(references_changed);
     }
 
+    /// Where uncounted work follows a block, as here, the check for the next block comes right after it: nothing runs after
+    /// the last optimization allowed.
+    if (optimizations_limit.isReached())
+        return;
+
     /// Compute aggregation hash-table preallocation keys here, BEFORE join runtime filters are added
     /// in the traversal below. A join runtime filter injects a per-execution-random constant into the
     /// probe-side Filter (see `joinRuntimeFilter.cpp`); hashing a plan that contains it would make an
@@ -483,8 +488,6 @@ void optimizeTreeSecondPass(
     /// Join runtime filters are registered and found in the lookup of the thread's query context, so they need a query.
     const bool add_join_runtime_filters = optimization_settings.enable_join_runtime_filters && CurrentThread::tryGetQueryContext();
     bool join_runtime_filters_were_added = false;
-    if (optimizations_limit.isReached())
-        return;
     bool joins_changed = false;
     traverseQueryPlan(stack, root,
         [&](auto & frame_node)
@@ -546,6 +549,9 @@ void optimizeTreeSecondPass(
         }
     }
 
+    if (optimizations_limit.isReached())
+        return;
+
     /// The runtime `FilterStep`s added and pushed down just above are invisible to the
     /// `updateQueryConditionCache` walk at the beginning of this function, but they change the
     /// running TopK threshold. Re-walk the plan so a TopK read under such a filter stops reusing and
@@ -582,8 +588,6 @@ void optimizeTreeSecondPass(
     /// alone (with `make_distributed_plan = 0`) keeps the normal single-node optimizer.
     const bool cascades_active = make_distributed_plan && optimization_settings.enable_cascades_optimizer;
 
-    if (optimizations_limit.isReached())
-        return;
     optimizations_limit.countIfApplied(applyParallelReplicas(query_plan, nodes, optimization_settings, extra_settings));
 
     /// The text index rewrite of the filters of the reads, which the results depend on, and the direct read, whose index read
@@ -1200,6 +1204,10 @@ void optimizeTreeSecondPass(
         optimizations_limit.countIfApplied(merged);
     }
 
+    /// Also before the checks of the forced projections, which would throw for a plan stopped here.
+    if (optimizations_limit.isReached())
+        return;
+
     /// The merges above rebuild `FilterStep`s and drop the QCC key, so re-walk to set it again
     if (optimization_settings.use_query_condition_cache
         && (join_runtime_filters_were_added || predicates_were_propagated || lazy_materialization_applied))
@@ -1248,8 +1256,6 @@ void optimizeTreeSecondPass(
     /// Before `applyOrder`: a window sorting read by layers keeps one stream per layer, which it may advertise.
     if (optimization_settings.read_in_order && !make_distributed_plan)
     {
-        if (optimizations_limit.isReached())
-            return;
         optimizations_limit.countIfApplied(optimizeWindowByLayers(root));
     }
 

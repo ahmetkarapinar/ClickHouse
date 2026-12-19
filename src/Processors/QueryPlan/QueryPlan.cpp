@@ -1087,6 +1087,10 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     if (effective_settings.remove_redundant_sorting)
         optimizations_limit.countIfApplied(QueryPlanOptimizations::tryRemoveRedundantSorting(root));
 
+    /// Nothing runs after the last optimization allowed, and the first pass lowers `arrayJoin` before its first check.
+    if (optimizations_limit.isReached())
+        return;
+
     QueryPlanOptimizations::optimizeTreeFirstPass(effective_settings, *root, nodes, *this, optimizations_limit);
     if (optimizations_limit.isReached())
         return;
