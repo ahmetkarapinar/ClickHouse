@@ -1,5 +1,5 @@
 -- The `optimizations` option of `EXPLAIN PLAN` applies only the first N query plan optimizations
--- and shows the plan as they left it, without the later passes of the plan optimization.
+-- and shows the plan as they left it.
 
 SET enable_analyzer = 1;
 SET explain_query_plan_default = 'legacy';
@@ -98,18 +98,24 @@ SELECT 5, count() > 0 FROM (EXPLAIN optimizations = 5 SELECT v FROM t_explain_pl
 DROP TABLE t_explain_plan_optimizations_merge;
 DROP TABLE t_explain_plan_optimizations;
 
-SELECT '-- the plans of materialized CTEs are fully optimized, as another CTE may run them while it is optimized';
+SELECT '-- resolving the materialized CTEs is one optimization; their plans are fully optimized, as another CTE may run them';
+-- 4 keeps the CTEs delayed; 5 resolves them, and the optimization of `r` builds its set, which runs the plan of `c`.
 DROP TABLE IF EXISTS t_explain_plan_optimizations_cte;
 CREATE TABLE t_explain_plan_optimizations_cte (k UInt64, v UInt64) ENGINE = MergeTree ORDER BY k;
 INSERT INTO t_explain_plan_optimizations_cte SELECT number, number FROM numbers(10);
 -- The set of `k IN` is built by the analysis of the primary key.
-SELECT count() > 0 FROM (EXPLAIN optimizations = 3
+SELECT 4, countIf(explain LIKE '%DelayedMaterializingCTEs%') > 0 FROM (EXPLAIN optimizations = 4
+    WITH c AS MATERIALIZED (SELECT a.number AS k FROM numbers(10) AS a JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5),
+    r AS MATERIALIZED (SELECT k FROM t_explain_plan_optimizations_cte WHERE k IN (SELECT k FROM c))
+    SELECT * FROM r AS x, r AS y)
+SETTINGS enable_materialized_cte = 1;
+SELECT 5, countIf(explain LIKE '%DelayedMaterializingCTEs%') FROM (EXPLAIN optimizations = 5
     WITH c AS MATERIALIZED (SELECT a.number AS k FROM numbers(10) AS a JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5),
     r AS MATERIALIZED (SELECT k FROM t_explain_plan_optimizations_cte WHERE k IN (SELECT k FROM c))
     SELECT * FROM r AS x, r AS y)
 SETTINGS enable_materialized_cte = 1;
 -- The set of `v IN` is built when the condition is moved to PREWHERE.
-SELECT count() > 0 FROM (EXPLAIN optimizations = 3
+SELECT 5, countIf(explain LIKE '%DelayedMaterializingCTEs%') FROM (EXPLAIN optimizations = 5
     WITH c AS MATERIALIZED (SELECT a.number AS k FROM numbers(10) AS a JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5),
     r AS MATERIALIZED (SELECT k FROM t_explain_plan_optimizations_cte WHERE v IN (SELECT k FROM c))
     SELECT * FROM r AS x, r AS y)
@@ -124,4 +130,5 @@ EXPLAIN fragments = 1, optimizations = 1 SELECT 1; -- { serverError NOT_IMPLEMEN
 EXPLAIN tree = 1, optimizations = 1 SELECT 1; -- { serverError NOT_IMPLEMENTED }
 EXPLAIN distributed = 1, optimizations = 1 SELECT 1; -- { serverError NOT_IMPLEMENTED }
 EXPLAIN optimizations = -1 SELECT 1; -- { serverError INVALID_SETTING_VALUE }
+EXPLAIN optimizations = 9223372036854775808 SELECT 1; -- { serverError INVALID_SETTING_VALUE }
 EXPLAIN ESTIMATE optimizations = 1 SELECT 1; -- { serverError NOT_IMPLEMENTED }

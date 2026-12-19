@@ -879,6 +879,10 @@ ExplainSettings<Settings> checkAndGetSettings(const ASTPtr & ast_settings, bool 
         else
         {
             auto value = change.value.safeGet<UInt64>();
+            /// The integer settings are `Int64`, where a larger value would become negative and mean "not set".
+            if (value > static_cast<UInt64>(std::numeric_limits<Int64>::max()))
+                throw Exception(ErrorCodes::INVALID_SETTING_VALUE, "Invalid value {} for setting \"{}\". "
+                                "Expected at most {}", value, change.name, std::numeric_limits<Int64>::max());
             settings.setIntegerSetting(change.name, value);
         }
     }
@@ -1268,7 +1272,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
             {
                 if (!settings.optimize)
                     throw Exception(ErrorCodes::BAD_ARGUMENTS, "Option 'optimizations' requires option 'optimize'");
-                /// The query fragments are planned by the second pass, which is skipped at the limit.
+                /// The query fragments are cut along the exchanges that the second pass adds, so a plan stopped in it may have none yet.
                 if (settings.query_plan_options.fragments)
                     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'optimizations' is not supported with option 'fragments'");
                 if (settings.query_plan_options.tree)
