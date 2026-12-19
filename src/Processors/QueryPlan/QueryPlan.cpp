@@ -1066,7 +1066,7 @@ bool QueryPlan::tryMoveRootFilterToPrewhere()
     return QueryPlanOptimizations::tryMoveFilterToPrewhere(*root, nodes);
 }
 
-void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_settings)
+void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_settings, std::optional<size_t> optimizations_to_apply)
 {
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::QueryPlanOptimizeMicroseconds);
 
@@ -1075,35 +1075,24 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     if (effective_settings.make_distributed_plan)
         disableProjectionsForDistributedPlan(effective_settings);
 
-    size_t applied_optimizations = 0;
+    /// Counts the optimizations of this plan only. The sub-plans are optimized with their own `optimize` call and no limit, so
+    /// they are complete: some of them run during the optimization, e.g. a set built for the index analysis runs the plan
+    /// of the CTE it reads.
+    QueryPlanOptimizations::OptimizationsLimit optimizations_limit{.limit = optimizations_to_apply};
 
     /// optimization need to be applied before "mergeExpressions" optimization
     /// it removes redundant sorting steps, but keep underlying expressions,
     /// so "mergeExpressions" optimization handles them afterwards
-    /// It counts as one optimization towards `max_optimizations_to_apply`. It runs first, so it never exceeds the limit.
-    if (effective_settings.remove_redundant_sorting && QueryPlanOptimizations::tryRemoveRedundantSorting(root))
-        ++applied_optimizations;
+    /// It counts as one optimization towards the limits. It runs first, so it never exceeds them.
+    if (effective_settings.remove_redundant_sorting)
+        optimizations_limit.countIfApplied(QueryPlanOptimizations::tryRemoveRedundantSorting(root));
 
-    const bool stopped_at_limit
-        = QueryPlanOptimizations::optimizeTreeFirstPass(effective_settings, *root, nodes, *this, applied_optimizations);
-
-    /// `EXPLAIN PLAN optimizations = N` shows the plan after exactly N optimizations, which the passes below would change.
-    if (stopped_at_limit)
+    QueryPlanOptimizations::optimizeTreeFirstPass(effective_settings, *root, nodes, *this, optimizations_limit);
+    if (optimizations_limit.isReached())
         return;
 
-    /// After the first pass, `EXPLAIN PLAN optimizations = N` counts the rest in `optimizations_limit`, which is only for this
-    /// plan. The sub-plans optimized below get the settings, so they are optimized fully: some of them run during the
-    /// optimization, e.g. a set built for the index analysis runs the plan of the CTE it reads.
-    QueryPlanOptimizations::OptimizationsLimit optimizations_limit;
-    if (effective_settings.stop_at_optimizations_limit)
-    {
-        optimizations_limit.limit = effective_settings.max_optimizations_to_apply;
-        optimizations_limit.applied = applied_optimizations;
-        effective_settings.stop_at_optimizations_limit = false;
-        effective_settings.max_optimizations_to_apply = 0;
-    }
-
-    if (QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this, optimizations_limit))
+    QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this, optimizations_limit);
+    if (optimizations_limit.isReached())
         return;
 
     /// Defer set/CTE expansion: a distributed plan builds the sets on the initiator and ships

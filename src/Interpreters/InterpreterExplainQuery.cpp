@@ -1328,13 +1328,14 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 optimization_settings.is_explain = true;
                 optimization_settings.use_skip_indexes_on_data_read_at_execution = getContext()->getSettingsRef()[Setting::use_skip_indexes_on_data_read];
                 optimization_settings.max_step_description_length = query_context->getSettingsRef()[Setting::query_plan_max_step_description_length];
-                /// Overrides the setting `query_plan_max_optimizations_to_apply`.
+                std::optional<size_t> optimizations_to_apply;
                 if (settings.optimizations > 0)
                 {
-                    optimization_settings.max_optimizations_to_apply = static_cast<size_t>(settings.optimizations);
-                    optimization_settings.stop_at_optimizations_limit = true;
+                    optimizations_to_apply = static_cast<size_t>(settings.optimizations);
+                    /// Overrides the setting `query_plan_max_optimizations_to_apply`, also for the sub-plans optimized with these settings.
+                    optimization_settings.max_optimizations_to_apply = 0;
                 }
-                plan.optimize(optimization_settings);
+                plan.optimize(optimization_settings, optimizations_to_apply);
 
                 if (settings.query_plan_options.fragments || settings.query_plan_options.tree)
                 {

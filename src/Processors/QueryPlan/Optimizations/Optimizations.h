@@ -27,31 +27,20 @@ using FutureSetFromSubqueryPtr = std::shared_ptr<FutureSetFromSubquery>;
 namespace QueryPlanOptimizations
 {
 
-/// Main functions which optimize QueryPlan tree.
-/// First pass (ideally) apply local idempotent operations on top of Plan.
-/// `applied_optimizations` were applied before it and count towards `max_optimizations_to_apply`; the ones it applies are
-/// added. Returns true if `stop_at_optimizations_limit` stopped it at the limit.
-bool optimizeTreeFirstPass(
-    const QueryPlanOptimizationSettings & optimization_settings,
-    QueryPlan::Node & root,
-    QueryPlan::Nodes & nodes,
-    const QueryPlan & query_plan,
-    size_t & applied_optimizations);
-
-/// The limit of optimizations of `EXPLAIN PLAN optimizations = N` for the blocks after the first pass of the explained plan.
-/// Each block of the second pass that changed the plan counts as one optimization, as do building the sets and resolving
-/// the materialized CTEs.
+/// The optimizations applied to one plan by `QueryPlan::optimize`, and the limit of `EXPLAIN PLAN optimizations = N`.
+/// A rewrite of the first pass that changed the plan counts as one optimization, as does each block of the second pass that
+/// changed it, the removal of redundant sortings, building the sets and resolving the materialized CTEs.
 struct OptimizationsLimit
 {
     /// Empty without the option: no limit.
     std::optional<size_t> limit;
-    /// The optimizations applied so far, the first pass included.
+    /// The optimizations applied so far. Without a limit, the first pass checks them against `max_optimizations_to_apply`.
     size_t applied = 0;
 
-    /// Whether the limit is reached, checked before each block, as the first pass checks before each optimization.
+    /// Whether the limit is reached, checked before each optimization of the first pass and before each later block.
     [[nodiscard]] bool isReached() const { return limit && applied >= *limit; }
 
-    /// Counts a block that changed the plan.
+    /// Counts an optimization or a block that changed the plan.
     void countIfApplied(bool changed)
     {
         if (changed)
@@ -59,9 +48,19 @@ struct OptimizationsLimit
     }
 };
 
+/// Main functions which optimize QueryPlan tree.
+/// First pass (ideally) apply local idempotent operations on top of Plan.
+/// Stops where `optimizations_limit` is reached.
+void optimizeTreeFirstPass(
+    const QueryPlanOptimizationSettings & optimization_settings,
+    QueryPlan::Node & root,
+    QueryPlan::Nodes & nodes,
+    const QueryPlan & query_plan,
+    OptimizationsLimit & optimizations_limit);
+
 /// Second pass is used to apply read-in-order and attach a predicate to PK.
-/// Returns true if `optimizations_limit` stopped it before one of its blocks.
-bool optimizeTreeSecondPass(
+/// Stops before the first of its blocks where `optimizations_limit` is reached.
+void optimizeTreeSecondPass(
     const QueryPlanOptimizationSettings & optimization_settings,
     QueryPlan::Node & root,
     QueryPlan::Nodes & nodes,

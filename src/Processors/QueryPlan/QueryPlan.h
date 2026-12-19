@@ -186,7 +186,9 @@ public:
     /// `applyDistributedPlanFallbackToLocal` first (`buildQueryPipeline` does it), because set and CTE
     /// expansion is then left to `convertToDistributed`; a plan that skipped the decision keeps its
     /// `Delayed*` placeholder steps and fails with a logical error when the pipeline is built.
-    void optimize(const QueryPlanOptimizationSettings & optimization_settings);
+    /// With `optimizations_to_apply` (`EXPLAIN PLAN optimizations = N`), it stops after that many optimizations of this plan,
+    /// and the plan can't be executed. The sub-plans it optimizes get no limit.
+    void optimize(const QueryPlanOptimizationSettings & optimization_settings, std::optional<size_t> optimizations_to_apply = {});
 
     /// Makes the filter at the root of the plan the `PREWHERE` of the table that the plan reads, if that table can execute it.
     bool tryMoveRootFilterToPrewhere();
