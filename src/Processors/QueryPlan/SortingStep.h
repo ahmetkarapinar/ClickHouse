@@ -125,6 +125,7 @@ public:
     /// already carry disjoint sets of the partition key values, so sorting each stream independently is
     /// enough to keep every partition contiguous and sorted.
     void skipScatterByPartition() { skip_scatter_by_partition = true; }
+    [[nodiscard]] bool isScatterByPartitionSkipped() const { return skip_scatter_by_partition; }
 
     [[nodiscard]] bool isSortingForMergeJoin() const { return is_sorting_for_merge_join; }
 
@@ -197,6 +198,18 @@ public:
         UInt64 limit_by_offset_,
         UInt64 limit_by_outer_limit_,
         bool limit_by_always_read_till_end_);
+    /// Whether `updateLimitByHint` with these arguments would leave the hint as it is.
+    [[nodiscard]] bool hasSameLimitByHint(
+        const Names & limit_by_columns_,
+        UInt64 limit_by_length_,
+        UInt64 limit_by_offset_,
+        UInt64 limit_by_outer_limit_,
+        bool limit_by_always_read_till_end_) const
+    {
+        return limit_by_columns == limit_by_columns_ && limit_by_group_length == limit_by_length_ + limit_by_offset_
+            && limit_by_group_offset == limit_by_offset_ && limit_by_outer_limit == limit_by_outer_limit_
+            && limit_by_always_read_till_end == limit_by_always_read_till_end_;
+    }
 
     /// True when `transformPipeline` will attach the per-stream `LIMIT BY` pre-filter for the
     /// order this step currently has. A `FinishSorting` that still has to sort a suffix skips the

@@ -110,6 +110,7 @@ public:
     void runPostBuildPhase() override { join->runPostBuildPhase(); }
 
     void setEnableLazyColumnsIndexing(bool value) override { join->setEnableLazyColumnsIndexing(value); }
+    bool isLazyColumnsIndexingEnabled() const override { return join->isLazyColumnsIndexingEnabled(); }
 
 private:
     JoinPtr join;

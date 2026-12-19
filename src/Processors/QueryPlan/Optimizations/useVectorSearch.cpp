@@ -299,7 +299,9 @@ size_t tryUseVectorSearchWithVectorIndexFirstPass(QueryPlan::Node * parent_node,
     return no_layers_updated;
 }
 
-bool optimizeVectorSearchWithVectorIndexSecondPass(QueryPlan::Node & /*root*/, Stack & stack, QueryPlan::Nodes & /*nodes*/, const Optimization::ExtraSettings & settings)
+/// Returns whether a vector search optimization was applied. Sets `*changed` also if a filter was moved to `PREWHERE` instead.
+bool optimizeVectorSearchWithVectorIndexSecondPass(
+    QueryPlan::Node & /*root*/, Stack & stack, QueryPlan::Nodes & /*nodes*/, const Optimization::ExtraSettings & settings, bool * changed)
 {
     /// QueryPlan::Node * node = parent_node;
 
@@ -699,8 +701,11 @@ bool optimizeVectorSearchWithVectorIndexSecondPass(QueryPlan::Node & /*root*/, S
     if (vector_optimization_applied)
         read_from_mergetree_step->disableQueryConditionCache();
 
+    if (vector_optimization_applied && changed)
+        *changed = true;
+
     if (!vector_optimization_applied && settings.optimize_prewhere && filter_step)
-        optimizePrewhere(*filter_or_prewhere_node, settings.remove_unused_columns, false);
+        optimizePrewhere(*filter_or_prewhere_node, settings.remove_unused_columns, false, /*find_single_node_read=*/ nullptr, changed);
 
     return vector_optimization_applied;
 }

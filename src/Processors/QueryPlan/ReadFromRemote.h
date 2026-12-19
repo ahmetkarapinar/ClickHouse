@@ -61,6 +61,7 @@ public:
     [[nodiscard]] bool hasTotals() const;
 
     void allowReadingShardFromSeveralReplicas(bool allow) { allow_reading_shard_from_several_replicas = allow; }
+    [[nodiscard]] bool isReadingShardFromSeveralReplicasAllowed() const { return allow_reading_shard_from_several_replicas; }
 
     const ClusterProxy::SelectStreamFactory::Shards & getShards() const { return shards; }
 

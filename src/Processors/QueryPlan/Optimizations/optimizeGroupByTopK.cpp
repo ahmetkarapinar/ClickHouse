@@ -532,7 +532,9 @@ static Aggregator::Params::TopKParams topKByAllKeys(size_t num_key_columns, size
 ///
 /// Not over the shards of a `Distributed` table: they group by the types of their own tables, which the initiator
 /// converts to its own only after the merge, and cannot always see.
-static void tryOptimizeGroupByTopKOverRemoteMerge(
+///
+/// Returns whether the plan was changed.
+static bool tryOptimizeGroupByTopKOverRemoteMerge(
     QueryPlan::Node * node_above_merging,
     QueryPlan::Node * merging_node,
     size_t limit,
@@ -544,12 +546,12 @@ static void tryOptimizeGroupByTopKOverRemoteMerge(
     /// Under `max_rows_to_group_by` no replica would take the heap, and the sort would only cost.
     if (!merging_step.isFinal() || merging_step.isGroupingSets() || params.overflow_row || settings.max_rows_to_group_by > 0
         || params.keys.empty() || merging_node->children.size() != 1)
-        return;
+        return false;
 
     /// The merge streams in the order of the keys and lets `LIMIT` stop it early, and the replicas aggregate in order,
     /// which takes no heap.
     if (merging_step.memoryBoundMergingWillBeUsed())
-        return;
+        return false;
 
     QueryPlan::Node * input_node = merging_node->children.front();
     VectorWithMemoryTracking<QueryPlan::Node *> sources;
@@ -565,7 +567,7 @@ static void tryOptimizeGroupByTopKOverRemoteMerge(
     for (auto * source : sources)
     {
         if (typeid_cast<const ReadFromRemote *>(source->step.get()))
-            return;
+            return false;
         if (auto * parallel_replicas_read = typeid_cast<ReadFromParallelRemoteReplicasStep *>(source->step.get()))
             parallel_replicas_reads.push_back(parallel_replicas_read);
         else if (auto * plan_fragment_read = typeid_cast<ReadFromParallelReplicasStep *>(source->step.get()))
@@ -574,11 +576,11 @@ static void tryOptimizeGroupByTopKOverRemoteMerge(
             local_aggregating_nodes.push_back(source);
         else if (const auto * aggregating_step = typeid_cast<const AggregatingStep *>(source->step.get()); aggregating_step && aggregating_step->inOrder())
             /// The other replicas read the same table, so they aggregate in order as well, without the heap.
-            return;
+            return false;
     }
 
     if (parallel_replicas_reads.empty() && plan_fragment_reads.empty())
-        return;
+        return false;
 
     SortDescription sort_description;
     sort_description.reserve(params.keys.size());
@@ -609,6 +611,8 @@ static void tryOptimizeGroupByTopKOverRemoteMerge(
         auto top_k_params = topKByAllKeys(aggregating_step.getParams().keys.size(), limit, settings);
         applyTopK(aggregating_node, aggregating_step, std::move(top_k_params), settings, nodes);
     }
+
+    return true;
 }
 
 namespace
@@ -623,8 +627,13 @@ struct SplitAggregation
 
 }
 
+/// Sets `changed` if it applies a transformation.
 static size_t tryOptimizeGroupByTopKImpl(
-    QueryPlan::Node * parent_node, QueryPlan::Nodes & nodes, const Optimization::ExtraSettings & settings, const SplitAggregation * split)
+    QueryPlan::Node * parent_node,
+    QueryPlan::Nodes & nodes,
+    const Optimization::ExtraSettings & settings,
+    const SplitAggregation * split,
+    bool * changed = nullptr)
 {
     if (!settings.enable_group_by_top_k_optimization)
         return 0;
@@ -653,8 +662,13 @@ static size_t tryOptimizeGroupByTopKImpl(
                 params.top_k->nulls_directions,
                 settings,
                 nodes);
+            /// A tracker is returned only if the reading step was linked to it.
             if (threshold_tracker)
+            {
                 aggregating_step->setTopKThresholdTracker(std::move(threshold_tracker));
+                if (changed)
+                    *changed = true;
+            }
         }
         return 0;
     }
@@ -724,8 +738,9 @@ static size_t tryOptimizeGroupByTopKImpl(
 
     if (typeid_cast<const MergingAggregatedStep *>(next_node->step.get()))
     {
-        if (!sorting_step)
-            tryOptimizeGroupByTopKOverRemoteMerge(node_above_aggregation, next_node, limit, settings, nodes);
+        if (!sorting_step && tryOptimizeGroupByTopKOverRemoteMerge(node_above_aggregation, next_node, limit, settings, nodes)
+            && changed)
+            *changed = true;
         return 0;
     }
 
@@ -816,6 +831,9 @@ static size_t tryOptimizeGroupByTopKImpl(
         .threshold_tracker = nullptr,
     };
 
+    if (changed)
+        *changed = true;
+
     if (split)
     {
         split->partial_aggregating_step.applyTopKOptimization(std::move(top_k_params));
@@ -837,9 +855,10 @@ static size_t tryOptimizeGroupByTopKImpl(
     return 0;
 }
 
-size_t tryOptimizeGroupByTopK(QueryPlan::Node * parent_node, QueryPlan::Nodes & nodes, const Optimization::ExtraSettings & settings)
+size_t tryOptimizeGroupByTopK(
+    QueryPlan::Node * parent_node, QueryPlan::Nodes & nodes, const Optimization::ExtraSettings & settings, bool * changed)
 {
-    return tryOptimizeGroupByTopKImpl(parent_node, nodes, settings, /*split=*/ nullptr);
+    return tryOptimizeGroupByTopKImpl(parent_node, nodes, settings, /*split=*/ nullptr, changed);
 }
 
 void applyOrderedGroupByTopKToSplit(
@@ -853,11 +872,11 @@ void applyOrderedGroupByTopKToSplit(
     tryOptimizeGroupByTopKImpl(limit_node, nodes, settings, &split);
 }
 
-void applyGroupByTopKOfInitiator(
+bool applyGroupByTopKOfInitiator(
     QueryPlan::Node & root, QueryPlan::Nodes & nodes, size_t limit, const Optimization::ExtraSettings & settings)
 {
     if (settings.make_distributed_plan)
-        return;
+        return false;
 
     /// A replica runs the query up to the partial aggregation, so it is the root, maybe below the sets it builds
     /// and the marshalling of its output.
@@ -866,8 +885,12 @@ void applyGroupByTopKOfInitiator(
            && !node->children.empty())
         node = node->children.front();
 
-    if (auto * aggregating_step = validateAggregatingStep(node, /*final=*/ false))
-        applyTopK(node, *aggregating_step, topKByAllKeys(aggregating_step->getParams().keys.size(), limit, settings), settings, nodes);
+    auto * aggregating_step = validateAggregatingStep(node, /*final=*/ false);
+    if (!aggregating_step)
+        return false;
+
+    applyTopK(node, *aggregating_step, topKByAllKeys(aggregating_step->getParams().keys.size(), limit, settings), settings, nodes);
+    return true;
 }
 
 }

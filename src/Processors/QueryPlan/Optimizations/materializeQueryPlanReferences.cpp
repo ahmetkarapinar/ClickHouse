@@ -83,12 +83,13 @@ PreparedSets::Subqueries extractSetsForMaterialization(QueryPlan::Node & subplan
 
 }
 
-void materializeQueryPlanReferences(
+/// Returns whether the node was a `CommonSubplanReferenceStep`, which is always replaced.
+bool materializeQueryPlanReferences(
     QueryPlan::Node & node, QueryPlan::Nodes & nodes, std::vector<FutureSetFromSubqueryPtr> & extracted_sets) // STYLE_CHECK_ALLOW_STD_CONTAINERS -- this is `PreparedSets::Subqueries`; naming it here would need the full PreparedSets header
 {
     auto * subplan_reference = typeid_cast<CommonSubplanReferenceStep *>(node.step.get());
     if (!subplan_reference)
-        return;
+        return false;
 
     auto columns_to_use = subplan_reference->extractColumnsToUse();
 
@@ -115,10 +116,13 @@ void materializeQueryPlanReferences(
             node.children.size());
 
     node.step = projectOnlyUsedColumns(common_subplan->getInputHeaders().front(), columns_to_use);
+    return true;
 }
 
-void optimizeUnusedCommonSubplans(QueryPlan::Node & node)
+/// Returns whether a `CommonSubplanStep` was removed.
+bool optimizeUnusedCommonSubplans(QueryPlan::Node & node)
 {
+    bool changed = false;
     /// Decorrelation can wrap the same plan several times, and the node is visited once, so the whole chain is removed.
     while (typeid_cast<CommonSubplanStep *>(node.step.get()))
     {
@@ -132,7 +136,10 @@ void optimizeUnusedCommonSubplans(QueryPlan::Node & node)
 
         node.step = std::move(child->step);
         node.children = std::move(child->children);
+        changed = true;
     }
+
+    return changed;
 }
 
 }

@@ -10,14 +10,15 @@ namespace DB::QueryPlanOptimizations
 namespace
 {
 
-void addPlansForMaterializingCTEs(
+/// Returns whether the node was a `DelayedMaterializingCTEsStep`, which is always replaced.
+bool addPlansForMaterializingCTEs(
     QueryPlan & root_plan,
     QueryPlan::Node & node,
     QueryPlan::Nodes & nodes)
 {
     auto * delayed = typeid_cast<DelayedMaterializingCTEsStep *>(node.step.get());
     if (!delayed)
-        return;
+        return false;
 
     auto claimed_ctes = DelayedMaterializingCTEsStep::makePlansForCTEs(std::move(*delayed));
 
@@ -45,6 +46,7 @@ void addPlansForMaterializingCTEs(
     auto materializing_ctes = std::make_unique<MaterializingCTEsStep>(std::move(input_headers), std::move(ctes));
     materializing_ctes->setStepDescription("Materialize CTEs before main query execution");
     node.step = std::move(materializing_ctes);
+    return true;
 }
 
 /// Walk the plan tree and ask each `DelayedMaterializingCTEsStep` to optimize
@@ -97,7 +99,9 @@ bool optimizeMaterializedCTEPlans(
 
 }
 
-void resolveMaterializingCTEs(const QueryPlanOptimizationSettings & optimization_settings, QueryPlan & root_plan, QueryPlan::Node & root, QueryPlan::Nodes & nodes)
+/// Returns whether a `DelayedMaterializingCTEsStep` was replaced. Optimizing the plans of the CTEs does not count.
+bool resolveMaterializingCTEs(
+    const QueryPlanOptimizationSettings & optimization_settings, QueryPlan & root_plan, QueryPlan::Node & root, QueryPlan::Nodes & nodes)
 {
     /// First traversal: optimize the pre-built plan of every materialized CTE
     /// referenced by a `DelayedMaterializingCTEsStep` in the tree. The
@@ -112,7 +116,9 @@ void resolveMaterializingCTEs(const QueryPlanOptimizationSettings & optimization
     /// of DelayedMaterializingCTEsStep nodes that traversal 2 would visit is
     /// exactly the set traversal 1 already saw.
     if (!optimizeMaterializedCTEPlans(optimization_settings, root))
-        return;
+        return false;
+
+    bool changed = false;
 
     /// Second traversal: replace every remaining `DelayedMaterializingCTEsStep`
     /// with a `MaterializingCTEsStep`, attaching the plans of CTEs that have
@@ -124,7 +130,7 @@ void resolveMaterializingCTEs(const QueryPlanOptimizationSettings & optimization
     {
         auto & frame = stack.back();
 
-        addPlansForMaterializingCTEs(root_plan, *frame.node, nodes);
+        changed |= addPlansForMaterializingCTEs(root_plan, *frame.node, nodes);
 
         if (frame.next_child < frame.node->children.size())
         {
@@ -136,6 +142,8 @@ void resolveMaterializingCTEs(const QueryPlanOptimizationSettings & optimization
 
         stack.pop_back();
     }
+
+    return changed;
 }
 
 }

@@ -32,6 +32,7 @@ public:
     [[nodiscard]] const ActionsDAG & getExpression() const { return actions_dag; }
 
     void disableCompilation() { can_compile_expressions = false; }
+    [[nodiscard]] bool canCompileExpressions() const { return can_compile_expressions; }
 
     void describeActions(JSONBuilder::JSONMap & map) const override;
 
