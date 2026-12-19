@@ -19,6 +19,9 @@ Expression (Project names)
 1
 -- other options are allowed
 1
+-- the option overrides the setting also for the sets built for the index analysis and the scalar subqueries
+1
+1
 -- every query: 0 is optimize = 0, the full plan is reached and kept for every larger N
 aggregation_in_order	1	1	1
 cte_prewhere	1	1	1

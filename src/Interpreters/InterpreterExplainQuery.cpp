@@ -33,6 +33,7 @@
 #include <Interpreters/SecretArgumentsRegistry.h>
 #include <Functions/FunctionFactory.h>
 #include <Parsers/parseQuery.h>
+#include <Parsers/stripQuerySettings.h>
 
 #include <Access/Common/AccessFlags.h>
 #include <Access/Common/SQLSecurityDefs.h>
@@ -1311,7 +1312,21 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
             ContextPtr context;
 
             {
-                InterpreterSelectQueryAnalyzer interpreter(ast.getExplainedQuery(), query_context, options);
+                /// The option overrides `query_plan_max_optimizations_to_apply` also for the sub-plans that take their settings from the
+                /// context, such as a set built for the index analysis or a scalar subquery. The setting is also removed from the
+                /// top-level `SETTINGS` of the query, which `QueryTreeBuilder` would apply again to the context of the query node.
+                ASTPtr explained_query = ast.getExplainedQuery();
+                ContextPtr interpreter_context = query_context;
+                if (settings.optimizations > 0)
+                {
+                    static constexpr std::array settings_overridden{std::string_view{"query_plan_max_optimizations_to_apply"}};
+                    explained_query = explained_query->clone();
+                    removeSettingsFromQueryTopLevel(explained_query, settings_overridden);
+                    auto context_without_limit = Context::createCopy(query_context);
+                    context_without_limit->setSetting("query_plan_max_optimizations_to_apply", UInt64(0));
+                    interpreter_context = std::move(context_without_limit);
+                }
+                InterpreterSelectQueryAnalyzer interpreter(explained_query, interpreter_context, options);
                 /// Decide the distributed-to-local fallback the same way execution does, so the
                 /// explained plan and the interpreter context match a real run. Skipped without
                 /// `optimize`: the raw plan is shown and no distributed decision is ever made.
@@ -1330,11 +1345,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 optimization_settings.max_step_description_length = query_context->getSettingsRef()[Setting::query_plan_max_step_description_length];
                 std::optional<size_t> optimizations_to_apply;
                 if (settings.optimizations > 0)
-                {
                     optimizations_to_apply = static_cast<size_t>(settings.optimizations);
-                    /// Overrides the setting `query_plan_max_optimizations_to_apply`, also for the sub-plans optimized with these settings.
-                    optimization_settings.max_optimizations_to_apply = 0;
-                }
                 plan.optimize(optimization_settings, optimizations_to_apply);
 
                 if (settings.query_plan_options.fragments || settings.query_plan_options.tree)

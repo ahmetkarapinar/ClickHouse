@@ -72,6 +72,14 @@ CREATE TABLE t_explain_plan_optimizations_join (k UInt64, w UInt64) ENGINE = Mer
 INSERT INTO t_explain_plan_optimizations_join SELECT number, number FROM numbers(10);
 CREATE TABLE t_explain_plan_optimizations_merge (k UInt64, v UInt64) ENGINE = Merge(currentDatabase(), '^t_explain_plan_optimizations\$');
 CREATE TABLE t_explain_plan_optimizations_plans (name String, n Int64, plan Array(String)) ENGINE = MergeTree ORDER BY (name, n);
+
+SELECT '-- the option overrides the setting also for the sets built for the index analysis and the scalar subqueries';
+SELECT count() > 0 FROM (EXPLAIN optimizations = 1000 SELECT k FROM t_explain_plan_optimizations
+    WHERE k IN (SELECT a.number FROM numbers(3) AS a INNER JOIN numbers(3) AS b ON a.number = b.number WHERE b.number > 0)
+    SETTINGS query_plan_max_optimizations_to_apply = 1, use_index_for_in_with_subqueries = 1);
+SELECT count() > 0 FROM (EXPLAIN optimizations = 1000 SELECT k FROM t_explain_plan_optimizations
+    WHERE k = (SELECT max(a.number) FROM numbers(3) AS a INNER JOIN numbers(3) AS b ON a.number = b.number WHERE b.number > 0)
+    SETTINGS query_plan_max_optimizations_to_apply = 1);
 EOF
 
 # The plans of every N up to this bound; a query must need fewer optimizations.
