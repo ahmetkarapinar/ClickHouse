@@ -1315,7 +1315,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 /// The option overrides `query_plan_max_optimizations_to_apply` also for the sub-plans that take their settings from the
                 /// context, such as a set built for the index analysis or a scalar subquery. The setting is also removed from every
                 /// `SETTINGS` clause of the query, subqueries included, which `QueryTreeBuilder` would apply again to the context of
-                /// their query nodes.
+                /// their query nodes. A view keeps the `SETTINGS` of its definition.
                 ASTPtr explained_query = ast.getExplainedQuery();
                 ContextPtr interpreter_context = query_context;
                 if (settings.optimizations >= 0)
