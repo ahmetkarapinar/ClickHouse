@@ -29,7 +29,7 @@ namespace QueryPlanOptimizations
 
 /// The optimizations applied to one plan by `QueryPlan::optimize`, and the limit of `EXPLAIN PLAN optimizations = N`.
 /// A rewrite of the first pass that changed the plan counts as one optimization, as does each block of the second pass that
-/// changed it, the removal of redundant sortings, building the sets and resolving the materialized CTEs.
+/// changed it, building the sets and resolving the materialized CTEs. With a limit, also the removal of redundant sortings.
 struct OptimizationsLimit
 {
     /// Empty without the option: no limit.

@@ -44,6 +44,9 @@ SELECT countIf(explain LIKE '%JoinLogical%')
 FROM (EXPLAIN SELECT a.number, b.number FROM numbers(10) AS a INNER JOIN numbers(10) AS b ON a.number = b.number WHERE b.number > 5
     SETTINGS query_plan_max_optimizations_to_apply = 1);
 
+SELECT '-- the setting does not count the removal of redundant sortings';
+SELECT sum(number) FROM (SELECT number FROM numbers(10) ORDER BY number) SETTINGS query_plan_max_optimizations_to_apply = 6;
+
 SELECT '-- the option overrides the setting';
 SELECT
     (SELECT groupArray(explain) FROM (EXPLAIN optimizations = 1000 SELECT k, c FROM (SELECT number % 10 AS k, count() AS c FROM numbers(1000) GROUP BY k) WHERE k = 3
@@ -59,7 +62,6 @@ EXPLAIN tree = 1, optimizations = 1 SELECT 1; -- { serverError NOT_IMPLEMENTED }
 EXPLAIN distributed = 1, optimizations = 1 SELECT 1; -- { serverError NOT_IMPLEMENTED }
 EXPLAIN optimizations = -1 SELECT 1; -- { serverError INVALID_SETTING_VALUE }
 EXPLAIN optimizations = 9223372036854775808 SELECT 1; -- { serverError INVALID_SETTING_VALUE }
-EXPLAIN QUERY TREE passes = 9223372036854775808 SELECT 1; -- { serverError INVALID_SETTING_VALUE }
 EXPLAIN ESTIMATE optimizations = 1 SELECT 1; -- { serverError NOT_IMPLEMENTED }
 
 DROP TABLE IF EXISTS t_explain_plan_optimizations_merge;
@@ -78,6 +80,9 @@ SELECT count() > 0 FROM (EXPLAIN optimizations = 1000 SELECT k FROM t_explain_pl
     WHERE k IN (SELECT a.number FROM numbers(3) AS a INNER JOIN numbers(3) AS b ON a.number = b.number WHERE b.number > 0)
     SETTINGS query_plan_max_optimizations_to_apply = 1, use_index_for_in_with_subqueries = 1);
 SELECT count() > 0 FROM (EXPLAIN optimizations = 1000 SELECT k FROM t_explain_plan_optimizations
+    WHERE k = (SELECT max(a.number) FROM numbers(3) AS a INNER JOIN numbers(3) AS b ON a.number = b.number WHERE b.number > 0)
+    SETTINGS query_plan_max_optimizations_to_apply = 1);
+SELECT count() > 0 FROM (EXPLAIN optimizations = 0 SELECT k FROM t_explain_plan_optimizations
     WHERE k = (SELECT max(a.number) FROM numbers(3) AS a INNER JOIN numbers(3) AS b ON a.number = b.number WHERE b.number > 0)
     SETTINGS query_plan_max_optimizations_to_apply = 1);
 SELECT '-- and also over the setting written in a subquery';

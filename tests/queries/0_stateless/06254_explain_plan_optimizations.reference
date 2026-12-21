@@ -15,11 +15,14 @@ Expression (Project names)
 0	0	1
 -- the setting alone keeps the later passes, which make the join physical
 0
+-- the setting does not count the removal of redundant sortings
+45
 -- the option overrides the setting
 1
 -- other options are allowed
 1
 -- the option overrides the setting also for the sets built for the index analysis and the scalar subqueries
+1
 1
 1
 -- and also over the setting written in a subquery

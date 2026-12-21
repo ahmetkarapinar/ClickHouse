@@ -1083,9 +1083,13 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     /// optimization need to be applied before "mergeExpressions" optimization
     /// it removes redundant sorting steps, but keep underlying expressions,
     /// so "mergeExpressions" optimization handles them afterwards
-    /// It counts as one optimization towards the limits. It runs first, so it never exceeds them.
+    /// Counted only by `EXPLAIN PLAN optimizations = N`: `query_plan_max_optimizations_to_apply` limits the first pass alone.
     if (effective_settings.remove_redundant_sorting)
-        optimizations_limit.countIfApplied(QueryPlanOptimizations::tryRemoveRedundantSorting(root));
+    {
+        const bool sorting_removed = QueryPlanOptimizations::tryRemoveRedundantSorting(root);
+        if (optimizations_limit.limit)
+            optimizations_limit.countIfApplied(sorting_removed);
+    }
 
     /// Nothing runs after the last optimization allowed, and the first pass lowers `arrayJoin` before its first check.
     if (optimizations_limit.isReached())

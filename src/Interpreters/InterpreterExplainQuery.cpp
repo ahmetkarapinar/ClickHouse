@@ -880,8 +880,8 @@ ExplainSettings<Settings> checkAndGetSettings(const ASTPtr & ast_settings, bool 
         else
         {
             auto value = change.value.safeGet<UInt64>();
-            /// The integer settings are `Int64`, where a larger value would become negative and mean "not set".
-            if (value > static_cast<UInt64>(std::numeric_limits<Int64>::max()))
+            /// Above the `Int64` maximum, `optimizations` would become negative, which means "not set". Other options keep wrapping.
+            if (change.name == "optimizations" && value > static_cast<UInt64>(std::numeric_limits<Int64>::max()))
                 throw Exception(ErrorCodes::INVALID_SETTING_VALUE, "Invalid value {} for setting \"{}\". "
                                 "Expected at most {}", value, change.name, std::numeric_limits<Int64>::max());
             settings.setIntegerSetting(change.name, value);
@@ -1318,7 +1318,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 /// their query nodes.
                 ASTPtr explained_query = ast.getExplainedQuery();
                 ContextPtr interpreter_context = query_context;
-                if (settings.optimizations > 0)
+                if (settings.optimizations >= 0)
                 {
                     static constexpr std::array settings_overridden{std::string_view{"query_plan_max_optimizations_to_apply"}};
                     explained_query = explained_query->clone();
