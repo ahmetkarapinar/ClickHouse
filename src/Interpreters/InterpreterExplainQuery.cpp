@@ -33,6 +33,7 @@
 #include <Interpreters/SecretArgumentsRegistry.h>
 #include <Functions/FunctionFactory.h>
 #include <Parsers/parseQuery.h>
+#include <Parsers/stripQuerySettings.h>
 
 #include <Access/Common/AccessFlags.h>
 #include <Access/Common/SQLSecurityDefs.h>
@@ -662,6 +663,8 @@ struct QueryPlanSettings
     bool optimize = true;
     bool keep_logical_steps = false;
     bool json = false;
+    /// Apply only this number of query plan optimizations, all if negative.
+    Int64 optimizations = -1;
 
     constexpr static char name[] = "PLAN";
 
@@ -687,7 +690,10 @@ struct QueryPlanSettings
             {"estimates", query_plan_options.estimates},
     };
 
-    std::unordered_map<std::string, std::reference_wrapper<Int64>> integer_settings;
+    std::unordered_map<std::string, std::reference_wrapper<Int64>> integer_settings =
+    {
+            {"optimizations", optimizations},
+    };
 };
 
 struct QueryPipelineSettings
@@ -874,6 +880,10 @@ ExplainSettings<Settings> checkAndGetSettings(const ASTPtr & ast_settings, bool 
         else
         {
             auto value = change.value.safeGet<UInt64>();
+            /// Above the `Int64` maximum, `optimizations` would become negative, which means "not set". Other options keep wrapping.
+            if (change.name == "optimizations" && value > static_cast<UInt64>(std::numeric_limits<Int64>::max()))
+                throw Exception(ErrorCodes::INVALID_SETTING_VALUE, "Invalid value {} for setting \"{}\". "
+                                "Expected at most {}", value, change.name, std::numeric_limits<Int64>::max());
             settings.setIntegerSetting(change.name, value);
         }
     }
@@ -1259,6 +1269,24 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                     throw Exception(ErrorCodes::BAD_ARGUMENTS, "Option 'fragments' requires option 'optimize'");
             }
 
+            if (settings.optimizations >= 0)
+            {
+                if (!settings.optimize)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Option 'optimizations' requires option 'optimize'");
+                /// The query fragments are cut along the exchanges that the second pass adds, so a plan stopped in it may have none yet.
+                if (settings.query_plan_options.fragments)
+                    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'optimizations' is not supported with option 'fragments'");
+                if (settings.query_plan_options.tree)
+                    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'optimizations' is not supported with option 'tree'");
+                /// The plans of remote shards are explained without the option, so they would be fully optimized.
+                if (settings.query_plan_options.distributed)
+                    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'optimizations' is not supported with option 'distributed'");
+
+                /// Same as `optimize = 0`. Not passed as the limit, where 0 means no limit.
+                if (settings.optimizations == 0)
+                    settings.optimize = false;
+            }
+
             /// The `json = 1` document: a one-element array holding `element`, written as one record. `fragments = 1`
             /// writes its keys in camelCase, the keys of the steps too, so a reader of it sees one style.
             const auto write_json = [&](std::unique_ptr<JSONBuilder::JSONMap> element, bool camel_case_keys)
@@ -1284,7 +1312,22 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
             ContextPtr context;
 
             {
-                InterpreterSelectQueryAnalyzer interpreter(ast.getExplainedQuery(), query_context, options);
+                /// The option overrides `query_plan_max_optimizations_to_apply` also for the sub-plans that take their settings from the
+                /// context, such as a set built for the index analysis or a scalar subquery. The setting is also removed from every
+                /// `SETTINGS` clause of the query, subqueries included, which `QueryTreeBuilder` would apply again to the context of
+                /// their query nodes. A view keeps the `SETTINGS` of its definition.
+                ASTPtr explained_query = ast.getExplainedQuery();
+                ContextPtr interpreter_context = query_context;
+                if (settings.optimizations >= 0)
+                {
+                    static constexpr std::array settings_overridden{std::string_view{"query_plan_max_optimizations_to_apply"}};
+                    explained_query = explained_query->clone();
+                    removeSettingsFromQuery(explained_query, settings_overridden);
+                    auto context_without_limit = Context::createCopy(query_context);
+                    context_without_limit->setSetting("query_plan_max_optimizations_to_apply", UInt64(0));
+                    interpreter_context = std::move(context_without_limit);
+                }
+                InterpreterSelectQueryAnalyzer interpreter(explained_query, interpreter_context, options);
                 /// Decide the distributed-to-local fallback the same way execution does, so the
                 /// explained plan and the interpreter context match a real run. Skipped without
                 /// `optimize`: the raw plan is shown and no distributed decision is ever made.
@@ -1301,7 +1344,10 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 optimization_settings.is_explain = true;
                 optimization_settings.use_skip_indexes_on_data_read_at_execution = getContext()->getSettingsRef()[Setting::use_skip_indexes_on_data_read];
                 optimization_settings.max_step_description_length = query_context->getSettingsRef()[Setting::query_plan_max_step_description_length];
-                plan.optimize(optimization_settings);
+                std::optional<size_t> optimizations_to_apply;
+                if (settings.optimizations > 0)
+                    optimizations_to_apply = static_cast<size_t>(settings.optimizations);
+                plan.optimize(optimization_settings, optimizations_to_apply);
 
                 if (settings.query_plan_options.fragments || settings.query_plan_options.tree)
                 {
@@ -1423,6 +1469,9 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 throw Exception(ErrorCodes::INCORRECT_QUERY, "Only SELECT is supported for EXPLAIN ESTIMATE query");
 
             auto settings = checkAndGetSettings<QueryPlanSettings>(ast.getSettings());
+            /// The estimates are collected from the pipeline, which needs the fully optimized plan.
+            if (settings.optimizations >= 0)
+                throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'optimizations' is not supported in EXPLAIN ESTIMATE");
             QueryPlan plan;
             ContextPtr context = query_context;
 

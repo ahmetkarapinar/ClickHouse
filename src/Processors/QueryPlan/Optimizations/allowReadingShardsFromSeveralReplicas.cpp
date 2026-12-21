@@ -51,7 +51,8 @@ StreamOrderUse getStreamOrderUse(const IQueryPlanStep & step)
 
 }
 
-void allowReadingShardsFromSeveralReplicas(QueryPlan::Node & root)
+/// Returns whether the permission of some `ReadFromRemote` step changed.
+bool allowReadingShardsFromSeveralReplicas(QueryPlan::Node & root)
 {
     UnorderedMapWithMemoryTracking<ReadFromRemote *, bool> allowed;
     Stack stack;
@@ -78,8 +79,14 @@ void allowReadingShardsFromSeveralReplicas(QueryPlan::Node & root)
             it->second = it->second && allow;
     });
 
+    bool changed = false;
     for (const auto & [reading, allow] : allowed)
+    {
+        changed = changed || reading->isReadingShardFromSeveralReplicasAllowed() != allow;
         reading->allowReadingShardFromSeveralReplicas(allow);
+    }
+
+    return changed;
 }
 
 }

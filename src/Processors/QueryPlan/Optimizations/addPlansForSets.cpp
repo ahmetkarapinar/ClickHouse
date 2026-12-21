@@ -45,11 +45,12 @@ bool addPlansForSets(const QueryPlanOptimizationSettings & optimization_settings
 
 /// The sets of a `DelayedCreatingSetsStep` are used only below it, and no row reaches the steps above an
 /// always-false filter or a `LIMIT` that takes no row, so none of its sets is needed.
-void removeSetsOfAlwaysFalseScope(QueryPlan::Node & node, QueryPlan::Nodes & nodes)
+/// Returns whether the sets were removed.
+bool removeSetsOfAlwaysFalseScope(QueryPlan::Node & node, QueryPlan::Nodes & nodes)
 {
     auto * delayed = typeid_cast<DelayedCreatingSetsStep *>(node.step.get());
     if (!delayed || delayed->getSets().empty() || node.children.size() != 1)
-        return;
+        return false;
 
     QueryPlan::Node * cut = nullptr;
     for (auto * current = node.children.front(); current->children.size() == 1; current = current->children.front())
@@ -77,15 +78,15 @@ void removeSetsOfAlwaysFalseScope(QueryPlan::Node & node, QueryPlan::Nodes & nod
             && !typeid_cast<const DelayedCreatingSetsStep *>(current->step.get())
             && !typeid_cast<const ExtremesStep *>(current->step.get())
             && !typeid_cast<const BlocksMarshallingStep *>(current->step.get()))
-            return;
+            return false;
     }
 
     if (!cut)
-        return;
+        return false;
 
     auto *& input = cut->children.front();
     if (canProduceTotals(*input))
-        return;
+        return false;
 
     if (!typeid_cast<const ReadNothingStep *>(input->step.get()))
     {
@@ -95,6 +96,7 @@ void removeSetsOfAlwaysFalseScope(QueryPlan::Node & node, QueryPlan::Nodes & nod
     }
 
     std::ignore = delayed->detachSets();
+    return true;
 }
 
 }

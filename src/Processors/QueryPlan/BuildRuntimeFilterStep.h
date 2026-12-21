@@ -55,6 +55,7 @@ public:
     /// Make the built filter record its key values/range (see track_key_range). Called by plan
     /// optimizations whose pruning consumes them, e.g. markSealGatedReading.
     void enableKeyRangeTracking() { build_options.track_key_range = true; }
+    [[nodiscard]] bool isKeyRangeTrackingEnabled() const { return build_options.track_key_range; }
 
     /// Whether the completed filter is guaranteed to convert into a positive primary-key
     /// predicate (see buildRuntimeRangePredicate): positive containment semantics

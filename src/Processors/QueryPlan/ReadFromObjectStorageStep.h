@@ -100,6 +100,10 @@ public:
 
     /// Registers a JOIN runtime filter on a column that every row of this read passes.
     void addJoinRuntimeFilterIndexAnalysisOnDataRead(const RuntimeFilterIndexAnalysisDescriptor & descriptor);
+    [[nodiscard]] const RuntimeFilterIndexAnalysisDescriptors & getJoinRuntimeFiltersForFilePruning() const
+    {
+        return join_runtime_filters_for_file_pruning;
+    }
 
 private:
     /// What the main read keeps besides `required_names` when columns are split off.

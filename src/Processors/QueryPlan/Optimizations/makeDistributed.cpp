@@ -208,13 +208,15 @@ void validateDistributedPlanBucketCounts(const QueryPlanOptimizationSettings & o
         "distributed_plan_default_reader_bucket_count");
 }
 
-void tryMakeDistributedJoin(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
-void tryMakeDistributedAggregation(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
-void tryMakeDistributedSorting(const Stack & stack, QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
-void tryMakeDistributedRead(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
-void tryReplaceScatterGatherWithShuffle(QueryPlan::Node * node);
-void optimizeExchanges(QueryPlan::Node & root, const QueryPlanOptimizationSettings & optimization_settings);
-void materializeConstantsForSetOperationBranches(QueryPlan::Node & root, QueryPlan::Nodes & nodes);
+bool tryMakeDistributedJoin(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
+bool tryMakeDistributedAggregation(
+    QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
+bool tryMakeDistributedSorting(
+    const Stack & stack, QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
+bool tryMakeDistributedRead(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
+bool tryReplaceScatterGatherWithShuffle(QueryPlan::Node * node);
+bool optimizeExchanges(QueryPlan::Node & root, const QueryPlanOptimizationSettings & optimization_settings);
+bool materializeConstantsForSetOperationBranches(QueryPlan::Node & root, QueryPlan::Nodes & nodes);
 bool planContainsLogicalExchange(const QueryPlan::Node & root);
 void checkCascadesSupported(const QueryPlan::Node & root);
 void validateDistributedPlanBucketCounts(const QueryPlanOptimizationSettings & optimization_settings);
@@ -586,27 +588,29 @@ static size_t getKeylessScatterBucketCount(const QueryPlan::Node * source, const
 ///       ScatterExchange by hash(join_key)
 ///         Expression: compute join key for left source
 ///         ...
-void tryMakeDistributedJoin(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
+///
+/// Returns whether the plan was changed.
+bool tryMakeDistributedJoin(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
 {
     /// Is this a join step?
     auto * join_step = typeid_cast<JoinStepLogical *>(node.step.get());
     if (!join_step)
-        return;
+        return false;
 
     /// Joining two sources?
     if (node.children.size() != 2)
-        return;
+        return false;
 
     /// Check if join is possible to be distributed.
     const auto & join_info = join_step->getJoinOperator();
 
     /// Must have a known locality.
     if (join_info.locality != JoinLocality::Unspecified && join_info.locality != JoinLocality::Global)
-        return;
+        return false;
 
     /// Must have at least one equi-join predicate (required for shuffle partitioning).
     if (std::ranges::all_of(join_info.expression, [](const auto & expr) { return !expr.isFunction(JoinConditionOperator::Equals); }))
-        return;
+        return false;
 
     QueryPlan::Node * source_a = node.children[0];
     QueryPlan::Node * source_b = node.children[1];
@@ -660,12 +664,12 @@ void tryMakeDistributedJoin(QueryPlan::Node & node, QueryPlan::Nodes & nodes, co
         /// Keep type-incompatible joins single-node. Must precede preCalculateKeys(): bailing after
         /// it would leave the step with an input no child produces (LOGICAL_ERROR on deserialize).
         if (!shuffleJoinKeysHaveCommonType(join_info))
-            return;
+            return false;
 
         /// Extract expressions for calculating join on keys
         auto key_dags = join_step->preCalculateKeys(source_a->step->getOutputHeader(), source_b->step->getOutputHeader());
         if (!key_dags)
-            return;
+            return false;
 
         auto get_node_name = [](const auto * e) { return e->result_name; };
         auto join_keys_a = std::ranges::to<Names>(key_dags->first.keys | std::views::transform(get_node_name));
@@ -695,7 +699,8 @@ void tryMakeDistributedJoin(QueryPlan::Node & node, QueryPlan::Nodes & nodes, co
             }
             catch (const Exception &)
             {
-                return;
+                /// `preCalculateKeys` has already changed the join step.
+                return true;
             }
             hash_cast_types_a.push_back(common_type);
             hash_cast_types_b.push_back(common_type);
@@ -739,6 +744,7 @@ void tryMakeDistributedJoin(QueryPlan::Node & node, QueryPlan::Nodes & nodes, co
 
     /// Replace join node with gather node
     node = std::move(gather_node);
+    return true;
 }
 
 
@@ -808,16 +814,18 @@ static QueryPlanStepPtr makeMergeOfPartialStates(
     return merge_step;
 }
 
-void tryMakeDistributedAggregation(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
+/// Returns whether the plan was changed.
+bool tryMakeDistributedAggregation(
+    QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
 {
     /// Is this an aggregating step?
     auto * aggregating_step = typeid_cast<AggregatingStep *>(node.step.get());
     if (!aggregating_step)
-        return;
+        return false;
 
     /// Only one source is expected for aggregation step
     if (node.children.size() != 1)
-        return;
+        return false;
     QueryPlan::Node * source = node.children[0];
 
     Names aggregation_keys = aggregating_step->getParams().keys;
@@ -990,6 +998,8 @@ void tryMakeDistributedAggregation(QueryPlan::Node & node, QueryPlan::Nodes & no
         /// Replace aggregation node with gather node
         node = std::move(gather_node);
     }
+
+    return true;
 }
 
 /// Replaces SortingStep step with a subtree like this:
@@ -1013,16 +1023,18 @@ static bool mustReadTillEnd(const Stack & stack)
     return false;
 }
 
-void tryMakeDistributedSorting(const Stack & stack, QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
+/// Returns whether the plan was changed.
+bool tryMakeDistributedSorting(
+    const Stack & stack, QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
 {
     /// Is this a sorting step?
     auto * sorting_step = typeid_cast<SortingStep *>(node.step.get());
     if (!sorting_step)
-        return;
+        return false;
 
     /// Only one source is expected for sorting step
     if (node.children.size() != 1)
-        return;
+        return false;
     QueryPlan::Node * source = node.children[0];
 
     const size_t bucket_count = getKeylessScatterBucketCount(source, optimization_settings);
@@ -1060,24 +1072,26 @@ void tryMakeDistributedSorting(const Stack & stack, QueryPlan::Node & node, Quer
 
     /// Replace sorting node with gather node
     node = std::move(gather_node);
+    return true;
 }
 
 /// Replaces ReadFromMergeTree step with a subtree like this:
 ///
 ///   GatherExchange
 ///     (Distributed)ReadFromMergeTree
-void tryMakeDistributedRead(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
+/// Returns whether the plan was changed.
+bool tryMakeDistributedRead(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
 {
     /// Is this a read from MergeTree step?
     auto * read_from_merge_tree_step = typeid_cast<ReadFromMergeTree *>(node.step.get());
     auto * read_from_object_storage_step = typeid_cast<ReadFromObjectStorageStep *>(node.step.get());
 
     if (!read_from_merge_tree_step && !read_from_object_storage_step)
-        return;
+        return false;
 
     /// Should not have children
     if (!node.children.empty())
-        return;
+        return false;
 
     /// TODO: estimate number of buckets based on statistics and memory
     const size_t configured_bucket_count = optimization_settings.distributed_plan_default_reader_bucket_count;
@@ -1092,12 +1106,12 @@ void tryMakeDistributedRead(QueryPlan::Node & node, QueryPlan::Nodes & nodes, co
         auto analysis_result = read_from_merge_tree_step->getOrCreateAnalyzedResult();
         if (analysis_result && analysis_result->selected_rows <= optimization_settings.distributed_plan_max_rows_to_broadcast
             && !read_from_merge_tree_step->isSelectedForTopKFilterOptimization())
-            return;
+            return false;
 
         if (configured_bucket_count == 0)
         {
             if (!analysis_result)
-                return;
+                return false;
             bucket_count = chooseReaderBucketCount(analysis_result->selected_rows, optimization_settings);
         }
 
@@ -1108,7 +1122,7 @@ void tryMakeDistributedRead(QueryPlan::Node & node, QueryPlan::Nodes & nodes, co
         const size_t actual_buckets = read_from_merge_tree_step->setupDistributedReadBuckets(
             bucket_count, MAX_DISTRIBUTED_PLAN_BUCKET_COUNT);
         if (actual_buckets == 0)
-            return;
+            return false;
         bucket_count = actual_buckets;
     }
     else if (read_from_object_storage_step)
@@ -1118,14 +1132,14 @@ void tryMakeDistributedRead(QueryPlan::Node & node, QueryPlan::Nodes & nodes, co
         /// TODO: implement better logic for choosing number of parallel readers
         const auto total_rows = read_from_object_storage_step->totalRows();
         if (total_rows <= optimization_settings.distributed_plan_max_rows_to_broadcast)
-            return;
+            return false;
 
         if (configured_bucket_count == 0)
             bucket_count = chooseReaderBucketCount(*total_rows, optimization_settings);
 
         read_from_object_storage_step->setDistributedRead(bucket_count);
 #else
-        return;
+        return false;
 #endif
     }
 
@@ -1140,29 +1154,32 @@ void tryMakeDistributedRead(QueryPlan::Node & node, QueryPlan::Nodes & nodes, co
 
     /// Replace aggregation node with gather node
     node = std::move(gather_node);
+    return true;
 }
 
 
 /// If there is a Scatter step on top of Gather step then they can be replaced with Shuffle step that just
 /// repartitions data from the source set of buckets to the destination set of buckets.
-void tryReplaceScatterGatherWithShuffle(QueryPlan::Node * node)
+/// Returns whether the steps were replaced.
+bool tryReplaceScatterGatherWithShuffle(QueryPlan::Node * node)
 {
     if (node->children.size() != 1)
-        return;
+        return false;
 
     auto * scatter_step = typeid_cast<ScatterExchangeStep *>(node->step.get());
     if (!scatter_step)
-        return;
+        return false;
 
     auto * gather_step = typeid_cast<GatherExchangeStep *>(node->children[0]->step.get());
     if (!gather_step)
-        return;
+        return false;
 
     auto shuffle_step = std::make_unique<ShuffleExchangeStep>(node->children[0]->step->getOutputHeader(), scatter_step->getKeys(),
         gather_step->getSourceBucketCount(), scatter_step->getResultBucketCount(), scatter_step->getHashCastTypes());
     shuffle_step->setStepDescription(*scatter_step);
     node->step = std::move(shuffle_step);
     node->children = std::move(node->children[0]->children);
+    return true;
 }
 
 /// True if `column_name` reaches the step's output with its value unchanged, so a merge by it stays
@@ -1201,69 +1218,69 @@ static bool isSortColumnPreserved(const ActionsDAG & dag, const String & column_
 /// input order), and the sorted merge reproduces the exact global order of the single-node plan -
 /// otherwise a downstream step whose sort was removed based on the window's output order would silently
 /// receive unordered data. This must run before the exchange rewrites below, which replace the matched
-/// scatter/gather pairs with shuffles.
-static void tryPushWindowBelowSortedGather(QueryPlan::Node & subtree_root, const QueryPlanOptimizationSettings & optimization_settings)
+/// scatter/gather pairs with shuffles. Returns whether the window was pushed down.
+static bool tryPushWindowBelowSortedGather(QueryPlan::Node & subtree_root, const QueryPlanOptimizationSettings & optimization_settings)
 {
     if (subtree_root.children.size() != 1)
-        return;
+        return false;
     auto * window_step = typeid_cast<WindowStep *>(subtree_root.step.get());
     if (!window_step)
-        return;
+        return false;
 
     const auto & window_description = window_step->getWindowDescription();
     const auto & partition_by = window_description.partition_by;
     const auto & full_sort_description = window_description.full_sort_description;
     /// Without `PARTITION BY` every row belongs to one global partition; it cannot be split by hashing.
     if (partition_by.empty())
-        return;
+        return false;
 
     auto & root_child = *subtree_root.children.front();
     const auto * expression_step = typeid_cast<const ExpressionStep *>(root_child.step.get());
     if (expression_step)
     {
         if (root_child.children.size() != 1 || !canHoistGatherThroughStep(*expression_step))
-            return;
+            return false;
 
         for (const auto & sort_column : full_sort_description)
             if (!isSortColumnPreserved(expression_step->getExpression(), sort_column.column_name))
-                return;
+                return false;
     }
 
     auto & gather_source = expression_step ? *root_child.children.front() : root_child;
     auto * gather_step = typeid_cast<GatherExchangeStep *>(gather_source.step.get());
     if (!gather_step || gather_source.children.size() != 1)
-        return;
+        return false;
     /// The gather must guarantee exactly the order the window needs; that is the evidence this
     /// gather-sort chain was built for this window.
     if (!gather_step->getMaintainSortDescription() || *gather_step->getMaintainSortDescription() != full_sort_description)
-        return;
+        return false;
 
     QueryPlan::Node * sorting_node = gather_source.children[0];
     auto * sorting_step = typeid_cast<SortingStep *>(sorting_node->step.get());
     if (!sorting_step || sorting_node->children.size() != 1)
-        return;
+        return false;
     if (sorting_step->getType() != SortingStep::Type::Full)
-        return;
+        return false;
     /// A pushed-down limit truncates per bucket; retargeting the scatter would change which rows
     /// survive it. Limit pushdown keeps the `Limit` step above the gather today, so this does not
     /// match - the guard keeps the rule sound if that ever changes.
     if (sorting_step->getLimit() != 0)
-        return;
+        return false;
     const auto & sorting_description = sorting_step->getSortDescription();
     if (sorting_description.size() < full_sort_description.size()
         || !std::equal(full_sort_description.begin(), full_sort_description.end(), sorting_description.begin()))
-        return;
+        return false;
 
     QueryPlan::Node * scatter_node = sorting_node->children[0];
     auto * scatter_step = typeid_cast<ScatterExchangeStep *>(scatter_node->step.get());
     if (!scatter_step || scatter_node->children.size() != 1)
-        return;
+        return false;
     /// Only retarget the free "any" scatter the sorting transform inserted; a keyed scatter serves
     /// some other operator's placement.
     if (!scatter_step->getKeys().empty())
-        return;
+        return false;
     if (scatter_step->getResultBucketCount() <= 1)
-        return;
+        return false;
 
     /// The partition keys must survive as plain columns at the scatter input, or they cannot be hashed.
     /// Types whose hash disagrees with `compareAt` (floats, `JSON`, `Dynamic` - see
@@ -1275,9 +1292,9 @@ static void tryPushWindowBelowSortedGather(QueryPlan::Node & subtree_root, const
     for (const auto & partition_column : partition_by)
     {
         if (!scatter_input_header->has(partition_column.column_name))
-            return;
+            return false;
         if (keyTypeBreaksHashSharding(*scatter_input_header->getByName(partition_column.column_name).type))
-            return;
+            return false;
         partition_names.push_back(partition_column.column_name);
     }
 
@@ -1310,14 +1327,17 @@ static void tryPushWindowBelowSortedGather(QueryPlan::Node & subtree_root, const
     LOG_DEBUG(getLogger("tryPushWindowBelowSortedGather"),
         "Distributing window '{}' across {} buckets by ({})",
         window_name, bucket_count, fmt::join(partition_names, ", "));
+    return true;
 }
 
 /// 1. Moves exchanges where possible to parallelize more work. Example: if there is a Filter step on top of an GatherExchange step
 /// then filter step can be moved below the exchange step to allow parallel processing.
 /// 2. Removes unnecessary exchanges. Example: if there is a ShuffleExchange step on top of another exchange step then child
 /// exchange step can be removed.
-void optimizeExchanges(QueryPlan::Node & root, const QueryPlanOptimizationSettings & optimization_settings)
+/// Returns whether the plan was changed.
+bool optimizeExchanges(QueryPlan::Node & root, const QueryPlanOptimizationSettings & optimization_settings)
 {
+    bool changed = false;
     Stack stack;
 
     /// Window push-down first, on the exact shapes the `tryMakeDistributed*` pass produced - the
@@ -1333,7 +1353,7 @@ void optimizeExchanges(QueryPlan::Node & root, const QueryPlanOptimizationSettin
             stack.push_back(next_frame);
             continue;
         }
-        tryPushWindowBelowSortedGather(*frame.node, optimization_settings);
+        changed |= tryPushWindowBelowSortedGather(*frame.node, optimization_settings);
         stack.pop_back();
     }
 
@@ -1391,11 +1411,12 @@ void optimizeExchanges(QueryPlan::Node & root, const QueryPlanOptimizationSettin
                     {
                         std::swap(frame.node->step, child_node.step);
                         frame.node->step->updateInputHeader(expression_header);
+                        changed = true;
                     }
                 }
             }
 
-            tryReplaceScatterGatherWithShuffle(frame.node);
+            changed |= tryReplaceScatterGatherWithShuffle(frame.node);
 
             if (const auto * shuffle = dynamic_cast<const ShuffleExchangeStep *>(frame.node->step.get()))
             {
@@ -1404,18 +1425,21 @@ void optimizeExchanges(QueryPlan::Node & root, const QueryPlanOptimizationSettin
                 {
                     frame.node->step = std::move(frame.node->children[0]->step);
                     frame.node->children = std::move(frame.node->children[0]->children);
+                    changed = true;
                 }
             }
         }
 
         stack.pop_back();
     }
+
+    return changed;
 }
 
 
 /// Wraps every constant column produced by a `UNION` branch in `materialize`, so the branch exposes
-/// a full column instead of a constant.
-static void materializeBranchConstants(QueryPlan::Node & branch, QueryPlan::Nodes & nodes)
+/// a full column instead of a constant. Returns whether an expression was added.
+static bool materializeBranchConstants(QueryPlan::Node & branch, QueryPlan::Nodes & nodes)
 {
     const auto & header = branch.step->getOutputHeader();
 
@@ -1430,7 +1454,7 @@ static void materializeBranchConstants(QueryPlan::Node & branch, QueryPlan::Node
     }
 
     if (!has_constants)
-        return;
+        return false;
 
     ActionsDAG materialize_dag(header->getColumnsWithTypeAndName());
     for (auto *& output : materialize_dag.getOutputs())
@@ -1440,6 +1464,7 @@ static void materializeBranchConstants(QueryPlan::Node & branch, QueryPlan::Node
     }
 
     makeExpressionNodeOnTopOf(branch, std::move(materialize_dag), nodes, makeDescription("Materialize constants for set operation"));
+    return true;
 }
 
 /// Plan serialization stores only column names and types, so constness is re-derived per step on
@@ -1451,8 +1476,12 @@ static void materializeBranchConstants(QueryPlan::Node & branch, QueryPlan::Node
 /// `IntersectOrExceptStep` is not itself distributed, but a materialized `UnionStep` beneath one of its
 /// inputs changes that input's constness, so it needs the same treatment to keep its header check
 /// satisfied when its input headers are refreshed.
-void materializeConstantsForSetOperationBranches(QueryPlan::Node & root, QueryPlan::Nodes & nodes)
+///
+/// Returns whether the plan was changed.
+bool materializeConstantsForSetOperationBranches(QueryPlan::Node & root, QueryPlan::Nodes & nodes)
 {
+    bool changed = false;
+
     struct Frame
     {
         QueryPlan::Node * node = nullptr;
@@ -1481,7 +1510,7 @@ void materializeConstantsForSetOperationBranches(QueryPlan::Node & root, QueryPl
         if (typeid_cast<UnionStep *>(node.step.get()) || typeid_cast<IntersectOrExceptStep *>(node.step.get()))
         {
             for (auto * branch : node.children)
-                materializeBranchConstants(*branch, nodes);
+                changed |= materializeBranchConstants(*branch, nodes);
         }
 
         /// Materializing a branch changed a child output header, so refresh this step's input headers
@@ -1499,10 +1528,15 @@ void materializeConstantsForSetOperationBranches(QueryPlan::Node & root, QueryPl
             child_headers.push_back(std::move(child_output));
         }
         if (headers_changed)
+        {
             node.step->updateInputHeaders(std::move(child_headers));
+            changed = true;
+        }
 
         stack.pop_back();
     }
+
+    return changed;
 }
 
 

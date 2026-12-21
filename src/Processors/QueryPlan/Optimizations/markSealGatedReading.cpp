@@ -10,6 +10,8 @@
 #include <Processors/QueryPlan/ReadFromMergeTree.h>
 #include <Common/VectorWithMemoryTracking.h>
 
+#include <algorithm>
+
 namespace DB
 {
 namespace QueryPlanOptimizations
@@ -67,35 +69,36 @@ BuildRuntimeFilterStep * findBuildSideRuntimeFilter(QueryPlan::Node * node, cons
     return nullptr;
 }
 
-void tryMarkJoin(QueryPlan::Node & node)
+/// Returns whether the join, its read or its runtime filters were marked anew.
+bool tryMarkJoin(QueryPlan::Node & node)
 {
     auto * join_step = typeid_cast<JoinStep *>(node.step.get());
     if (!join_step || node.children.size() != 2)
-        return;
+        return false;
 
     /// Only the hash-join pipeline (build the right side first) wires the seal.
     if (join_step->getJoin()->pipelineType() != JoinPipelineType::FillRightFirst)
-        return;
+        return false;
 
     /// A set-operation join starts the build only after its probe side has a row, so this would deadlock.
     if (join_step->getJoin()->getTableJoin().setOperation() != JoinSetOperation::None)
-        return;
+        return false;
 
     const size_t probe_idx = join_step->swap_streams ? 1 : 0;
 
     auto * reading = findProbeSideReading(node.children[probe_idx]);
     if (!reading)
-        return;
+        return false;
 
     /// The applied runtime filters of the read, registered by collectAppliedJoinRuntimeFilters
     /// (they may belong to several joins of the plan; the build-side lookup below associates
     /// each with this join or rejects it).
     const auto & matches = reading->getJoinRuntimeFiltersForIndexAnalysis();
     if (matches.empty())
-        return;
+        return false;
 
     if (reading->isQueryWithFinal() || reading->isParallelReadingEnabled())
-        return;
+        return false;
 
     /// Cover the longest primary-key PREFIX with the matched filters, in the key order: only
     /// a prefix condition can cut mark ranges (a filter on a non-leading key column selects
@@ -131,36 +134,49 @@ void tryMarkJoin(QueryPlan::Node & node)
     }
 
     if (prefix.empty())
-        return;
+        return false;
+
+    bool changed = false;
 
     /// The filters must record the exact key values (or at least the range envelope) for the
     /// seal to prune anything; this is off by default (it costs a bit at build time) unless
     /// enable_join_runtime_filters_index_analysis already turned it on.
     for (auto * build_step : build_steps)
+    {
+        changed |= !build_step->isKeyRangeTrackingEnabled();
         build_step->enableKeyRangeTracking();
+    }
+
+    changed |= join_step->getSealGateKey() != prefix.front().filter_id;
+    const auto * gated_filters = reading->getSealGatedReadingFilters();
+    const auto filter_id = &RuntimeFilterIndexAnalysisDescriptor::filter_id;
+    changed |= !gated_filters || !std::ranges::equal(*gated_filters, prefix, {}, filter_id, filter_id);
 
     /// The gating (pipeline) edge is keyed by the leading filter; the refiner picks up the
     /// whole prefix from the runtime filter lookup once the seal arrives (all the filters of
     /// this join are complete by then: their transforms are upstream of the seal emitter).
     join_step->enableSealGatedProbeReading(prefix.front().filter_id);
     reading->enableSealGatedReading(std::move(prefix));
+    return changed;
 }
 
 }
 
-void markSealGatedReading(QueryPlan::Node & root)
+bool markSealGatedReading(QueryPlan::Node & root)
 {
+    bool changed = false;
     VectorWithMemoryTracking<QueryPlan::Node *> stack = {&root};
     while (!stack.empty())
     {
         auto * node = stack.back();
         stack.pop_back();
 
-        tryMarkJoin(*node);
+        changed |= tryMarkJoin(*node);
 
         for (auto * child : node->children)
             stack.push_back(child);
     }
+    return changed;
 }
 
 }

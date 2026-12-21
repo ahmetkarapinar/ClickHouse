@@ -292,6 +292,8 @@ struct SplitResult
     /// Set when `optimizeLazyFinal` must stop right after the split: either the plan was replaced in-place
     /// (all parts non-intersecting), or lazy FINAL does not apply and the reading step was left untouched.
     bool fully_replaced = false;
+    /// Whether the plan or the ranges of the reading step were changed.
+    bool changed = false;
 };
 
 /// Try to split parts into non-intersecting and intersecting by primary key.
@@ -339,7 +341,7 @@ static SplitResult trySplitNonIntersectingParts(
 
         auto expected_header = reading_step->getOutputHeader();
         query_plan.replaceNodeWithPlan(read_node, std::move(*plan), expected_header);
-        return {.non_intersecting_plan = nullptr, .fully_replaced = true};
+        return {.non_intersecting_plan = nullptr, .fully_replaced = true, .changed = true};
     }
 
     /// The set/true-branch machinery built for intersecting parts reads through the lazy true-branch
@@ -357,6 +359,7 @@ static SplitResult trySplitNonIntersectingParts(
     if (split.non_intersecting_parts_ranges.empty())
         return {};
 
+    bool changed = false;
     /// Update the original reading step to only have intersecting parts.
     /// Adjust index_stats by subtracting the non-intersecting contribution,
     /// then add a NonIntersectingSplit entry showing the split.
@@ -393,18 +396,21 @@ static SplitResult trySplitNonIntersectingParts(
             .num_granules_after = intersecting_marks});
 
         reading_step->setAnalyzedResult(analyzed_result);
+        changed = true;
     }
 
     auto plan = createNonIntersectingPlan(
         std::move(split.non_intersecting_parts_ranges), reading_step, filter_step);
 
     if (!plan)
-        return {};
+        return {.non_intersecting_plan = nullptr, .fully_replaced = false, .changed = changed};
 
-    return {.non_intersecting_plan = std::make_unique<QueryPlan>(std::move(*plan))};
+    return {.non_intersecting_plan = std::make_unique<QueryPlan>(std::move(*plan)), .fully_replaced = false, .changed = true};
 }
 
-void optimizeLazyFinal(const Stack & stack, QueryPlan & query_plan, QueryPlan::Nodes & nodes [[maybe_unused]], const QueryPlanOptimizationSettings & optimization_settings)
+/// Returns whether the plan or the reading step was changed.
+bool optimizeLazyFinal(
+    const Stack & stack, QueryPlan & query_plan, QueryPlan::Nodes & nodes [[maybe_unused]], const QueryPlanOptimizationSettings & optimization_settings)
 {
     /// Match ReadFromMergeTree at the bottom of the stack.
     /// This runs after optimizePrimaryKeyConditionAndLimit, so the WHERE filter
@@ -412,19 +418,19 @@ void optimizeLazyFinal(const Stack & stack, QueryPlan & query_plan, QueryPlan::N
     auto * read_node = stack.back().node;
     auto * reading_step = typeid_cast<ReadFromMergeTree *>(read_node->step.get());
     if (!reading_step)
-        return;
+        return false;
 
     if (!reading_step->isQueryWithFinal())
-        return;
+        return false;
 
     /// The reads built below do not keep the bucket ranges of a distributed read, so every bucket would return all rows.
     if (reading_step->getDistributedReadBucketCount() > 0)
-        return;
+        return false;
 
     /// Only ReplacingMergeTree is supported.
     const auto & data = reading_step->getMergeTreeData();
     if (data.merging_params.mode != MergeTreeData::MergingParams::Replacing)
-        return;
+        return false;
 
     /// The steps above may rely on the reading step producing rows in the order of the
     /// sorting key, but the set-building replacement plan does not produce rows in any
@@ -438,7 +444,7 @@ void optimizeLazyFinal(const Stack & stack, QueryPlan & query_plan, QueryPlan::N
     /// a projection: join-order estimation runs index analysis for join relations and
     /// memoizes the result (see estimateReadRowsCount in RelationStatisticsEstimator.cpp).
     if (auto analyzed = reading_step->getAnalyzedResult(); analyzed && analyzed->readFromProjection())
-        return;
+        return false;
 
     /// Find a LIMIT that applies directly to the reading step's output (only Expression/Filter
     /// steps in between). Such a limit lets the query stop reading early, which the set-building
@@ -483,23 +489,23 @@ void optimizeLazyFinal(const Stack & stack, QueryPlan & query_plan, QueryPlan::N
         if (auto * f = typeid_cast<FilterStep *>(parent_step))
             filter_step = f;
         else if (typeid_cast<InputSelectorStep *>(parent_step))
-            return; /// Already inside an InputSelectorStep — avoid infinite re-application.
+            return false; /// Already inside an InputSelectorStep — avoid infinite re-application.
     }
 
     /// We need either a filter or prewhere/row_policy to make this worthwhile.
     if (!filter_step && !reading_step->getPrewhereInfo() && !reading_step->getRowLevelFilter())
-        return;
+        return false;
 
     /// The key set built below would skip rows that a stateful function sees before the filter.
     if ((filter_step && hasRowDependentFunctions(filter_step->getExpression())) || hasRowDependentFilters(*reading_step))
-        return;
+        return false;
 
     const auto & metadata_snapshot = reading_step->getStorageMetadata();
     const auto & primary_key = metadata_snapshot->getPrimaryKey();
 
     /// Skip if primary key is empty (ORDER BY tuple()) — no PK columns to build a set from.
     if (primary_key.column_names.empty())
-        return;
+        return false;
 
     /// Run early index analysis so the analyzed (PK-filtered) parts can be used
     /// both for the non-intersecting split and for the set/true-branch plans.
@@ -513,7 +519,7 @@ void optimizeLazyFinal(const Stack & stack, QueryPlan & query_plan, QueryPlan::N
     if (!analyzed_result)
         analyzed_result = reading_step->selectRangesToRead();
     if (reading_step->getParts().empty())
-        return;
+        return false;
 
     /// A limit below the number of selected rows means the query is expected to finish early.
     const bool stops_reading_early = reading_in_order
@@ -528,11 +534,11 @@ void optimizeLazyFinal(const Stack & stack, QueryPlan & query_plan, QueryPlan::N
         reading_step, analyzed_result, filter_step, read_node, query_plan, /*allow_partial_split=*/ !stops_reading_early);
 
     if (split_result.fully_replaced)
-        return;
+        return split_result.changed;
 
     /// `trySplitNonIntersectingParts` can return before running these checks, e.g. for a `Nullable` key.
     if (stops_reading_early || !reading_step->getIndexReadTasks().empty())
-        return;
+        return split_result.changed;
 
     const auto & context = reading_step->getContext();
     const auto & storage_snapshot = reading_step->getStorageSnapshot();
@@ -651,7 +657,7 @@ void optimizeLazyFinal(const Stack & stack, QueryPlan & query_plan, QueryPlan::N
     {
         SelectQueryInfo set_query_info = reading_step->getQueryInfo();
         if (!set_query_info.table_expression_modifiers)
-            return;
+            return split_result.changed;
         /// Remove FINAL for the set-building read — we want all rows.
         set_query_info.table_expression_modifiers->setHasFinal(false);
 
@@ -919,6 +925,7 @@ void optimizeLazyFinal(const Stack & stack, QueryPlan & query_plan, QueryPlan::N
     }
 
     query_plan.replaceNodeWithPlan(read_node, std::move(result_plan), expected_header);
+    return true;
 }
 
 }

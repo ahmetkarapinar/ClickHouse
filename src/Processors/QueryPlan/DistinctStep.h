@@ -93,6 +93,7 @@ public:
     /// In that case the final DISTINCT can deduplicate every stream independently and skip merging them
     /// into a single stream.
     void skipStreamMerging() { skip_stream_merging = true; }
+    [[nodiscard]] bool isStreamMergingSkipped() const { return skip_stream_merging; }
 
     /// The step must return the rows in their input order: it runs above the `ORDER BY` sorting of its
     /// query (set by the planners), or the optimizer propagates a global order through it, which the steps
@@ -105,12 +106,14 @@ public:
     /// Allow final deduplication to run in parallel by partitioning streams by the hash of the `DISTINCT`
     /// columns. Input-order requirements and sorted deduplication take precedence.
     void enableParallelDistinct() { parallel_distinct = true; }
+    [[nodiscard]] bool isParallelDistinctEnabled() const { return parallel_distinct; }
 
     /// Merge the small output chunks of a preliminary step before a parallel final step scatters them (see
     /// `DistinctTransform`). The transform bounds the delay by the input rows it consumes, so this is enabled
     /// only when the input comes straight from a read and cannot stall behind a step that suppresses rows.
     /// This affects only performance, so it is not serialized.
     void coalesceOutput() { coalesce_output = true; }
+    [[nodiscard]] bool isOutputCoalesced() const { return coalesce_output; }
 
     /// The input rows are already distinct, so the step only enforces the limit on rows, with the rows it passes as the
     /// set.

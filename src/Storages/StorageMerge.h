@@ -241,7 +241,8 @@ public:
     /// Forwards `ReadFromMergeTree::setPreferMultipleStreams` to the child reading steps of the ordered
     /// pipeline (not to the build side of a join or the source of a set), so that
     /// per-stream work installed above a `Merge` table is not serialized by the child reads.
-    void setPreferMultipleStreams();
+    /// Returns whether a child reading step did not prefer multiple streams before.
+    bool setPreferMultipleStreams();
 
     /// Whether the child plans have been created (`filterTablesAndCreateChildrenPlans`).
     [[nodiscard]] bool hasChildPlans() const { return child_plans.has_value(); }

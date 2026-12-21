@@ -1066,7 +1066,7 @@ bool QueryPlan::tryMoveRootFilterToPrewhere()
     return QueryPlanOptimizations::tryMoveFilterToPrewhere(*root, nodes);
 }
 
-void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_settings)
+void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_settings, std::optional<size_t> optimizations_to_apply)
 {
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::QueryPlanOptimizeMicroseconds);
 
@@ -1075,14 +1075,33 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     if (effective_settings.make_distributed_plan)
         disableProjectionsForDistributedPlan(effective_settings);
 
+    /// Counts the optimizations of this plan only. The sub-plans are optimized with their own `optimize` call and no limit, so
+    /// they are complete: some of them run during the optimization, e.g. a set built for the index analysis runs the plan
+    /// of the CTE it reads.
+    QueryPlanOptimizations::OptimizationsLimit optimizations_limit{.limit = optimizations_to_apply};
+
     /// optimization need to be applied before "mergeExpressions" optimization
     /// it removes redundant sorting steps, but keep underlying expressions,
     /// so "mergeExpressions" optimization handles them afterwards
+    /// Counted only by `EXPLAIN PLAN optimizations = N`: `query_plan_max_optimizations_to_apply` limits the first pass alone.
     if (effective_settings.remove_redundant_sorting)
-        QueryPlanOptimizations::tryRemoveRedundantSorting(root);
+    {
+        const bool sorting_removed = QueryPlanOptimizations::tryRemoveRedundantSorting(root);
+        if (optimizations_limit.limit)
+            optimizations_limit.countIfApplied(sorting_removed);
+    }
 
-    QueryPlanOptimizations::optimizeTreeFirstPass(effective_settings, *root, nodes, *this);
-    QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this);
+    /// Nothing runs after the last optimization allowed, and the first pass lowers `arrayJoin` before its first check.
+    if (optimizations_limit.isReached())
+        return;
+
+    QueryPlanOptimizations::optimizeTreeFirstPass(effective_settings, *root, nodes, *this, optimizations_limit);
+    if (optimizations_limit.isReached())
+        return;
+
+    QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this, optimizations_limit);
+    if (optimizations_limit.isReached())
+        return;
 
     /// Defer set/CTE expansion: a distributed plan builds the sets on the initiator and ships
     /// their values with the worker tasks, so the non-serializable `CreatingSetsStep` expansion
@@ -1100,9 +1119,17 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     /// in this plan is claimed. `resolveMaterializingCTEs` then only
     /// materializes the CTEs that were not already materialized inplace.
     if (effective_settings.build_sets)
-        QueryPlanOptimizations::addStepsToBuildSets(effective_settings, *this, *root, nodes);
+    {
+        if (optimizations_limit.isReached())
+            return;
+        optimizations_limit.countIfApplied(QueryPlanOptimizations::addStepsToBuildSets(effective_settings, *this, *root, nodes));
+    }
     if (effective_settings.materialize_ctes)
-        QueryPlanOptimizations::resolveMaterializingCTEs(effective_settings, *this, *root, nodes);
+    {
+        if (optimizations_limit.isReached())
+            return;
+        optimizations_limit.countIfApplied(QueryPlanOptimizations::resolveMaterializingCTEs(effective_settings, *this, *root, nodes));
+    }
 }
 
 
