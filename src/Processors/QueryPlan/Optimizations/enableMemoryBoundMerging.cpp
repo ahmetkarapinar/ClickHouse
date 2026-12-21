@@ -14,16 +14,17 @@ namespace DB::QueryPlanOptimizations
 ///          - Aggregating/MergingAggregated
 ///
 /// and enable memory bound merging for remote steps if it was enabled for local aggregation.
-void enableMemoryBoundMerging(QueryPlan::Node & node)
+/// Returns whether it enabled it. The plan is optimized once, so the remote steps do not have it yet.
+bool enableMemoryBoundMerging(QueryPlan::Node & node)
 {
     auto * root_mergine_aggeregated = typeid_cast<MergingAggregatedStep *>(node.step.get());
     if (!root_mergine_aggeregated)
-        return;
+        return false;
 
     const auto & union_node = *node.children.front();
     auto * union_step = typeid_cast<UnionStep *>(union_node.step.get());
     if (!union_step)
-        return;
+        return false;
 
     VectorWithMemoryTracking<ReadFromRemote *> reading_steps;
     VectorWithMemoryTracking<ReadFromParallelRemoteReplicasStep *> async_reading_steps;
@@ -42,7 +43,7 @@ void enableMemoryBoundMerging(QueryPlan::Node & node)
         else if (local_plan)
             /// Usually there is a single local plan.
             /// TODO: we can support many local plans and calculate common sort description prefix. Do we need it?
-            return;
+            return false;
         else
             local_plan = child_node;
     }
@@ -50,7 +51,7 @@ void enableMemoryBoundMerging(QueryPlan::Node & node)
     /// We determine output stream sort properties by a local plan (local because otherwise table could be unknown).
     /// If no local shard exist for this cluster, no sort properties will be provided, c'est la vie.
     if (local_plan == nullptr || (reading_steps.empty() && async_reading_steps.empty()))
-        return;
+        return false;
 
     SortDescription sort_description;
     bool enforce_aggregation_in_order = false;
@@ -74,7 +75,7 @@ void enableMemoryBoundMerging(QueryPlan::Node & node)
     }
 
     if (sort_description.empty())
-        return;
+        return false;
 
     for (auto & reading : reading_steps)
     {
@@ -91,6 +92,7 @@ void enableMemoryBoundMerging(QueryPlan::Node & node)
     }
 
     root_mergine_aggeregated->applyOrder(sort_description);
+    return true;
 }
 
 }

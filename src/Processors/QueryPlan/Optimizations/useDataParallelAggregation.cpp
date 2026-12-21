@@ -147,17 +147,18 @@ ActionsDAG buildArrayJoinDAG(const ArrayJoinStep & array_join)
     return dag;
 }
 
-void optimizeAggregationPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
+/// Returns true if the read outputs each partition through a separate port and the aggregation skips merging.
+bool optimizeAggregationPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
 {
     if (node.children.size() != 1)
-        return;
+        return false;
 
     auto * aggregating_step = typeid_cast<AggregatingStep *>(node.step.get());
     if (!aggregating_step)
-        return;
+        return false;
 
     if (aggregating_step->isGroupingSets())
-        return;
+        return false;
 
     /// `max_rows_to_group_by` is a global `GROUP BY` limit, enforced during the merge phase in normal
     /// aggregation. Aggregating each partition independently skips that merge, so the limit would be
@@ -166,12 +167,12 @@ void optimizeAggregationPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &,
     /// Fall back to normal aggregation, matching `make_distributed_plan`, which rejects this
     /// case for the same reason.
     if (aggregating_step->getParams().max_rows_to_group_by != 0)
-        return;
+        return false;
 
     const auto * expression_node = node.children.front();
     const auto * expression_step = typeid_cast<const ExpressionStep *>(expression_node->step.get());
     if (!expression_step)
-        return;
+        return false;
 
     auto * maybe_reading_step = expression_node->children.front()->step.get();
 
@@ -179,57 +180,69 @@ void optimizeAggregationPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &,
     {
         const auto * filter_node = expression_node->children.front();
         if (filter_node->children.size() != 1 || !filter_node->children.front()->step)
-            return;
+            return false;
         maybe_reading_step = filter_node->children.front()->step.get();
     }
 
     auto * reading = typeid_cast<ReadFromMergeTree *>(maybe_reading_step);
     if (!reading)
-        return;
+        return false;
 
     if (!reading->willOutputEachPartitionThroughSeparatePort()
         && isPartitionKeyFunctionOfKeys(
             reading->getStorageMetadata()->getPartitionKey(), expression_step->getExpression(), aggregating_step->getParams().keys))
     {
+        /// The read did not output each partition through a separate port.
         if (reading->requestOutputEachPartitionThroughSeparatePortForAggregation())
+        {
             aggregating_step->skipMerging();
+            return true;
+        }
     }
+    return false;
 }
 
-void optimizeLimitByPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
+/// Returns true if the read outputs each partition through a separate port and the `LIMIT BY` skips stream merging.
+bool optimizeLimitByPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
 {
     if (node.children.size() != 1)
-        return;
+        return false;
 
     auto * limit_by_step = typeid_cast<LimitByStep *>(node.step.get());
     if (!limit_by_step)
-        return;
+        return false;
 
     auto * reading = findReadingStep(*node.children.front());
     if (!reading)
-        return;
+        return false;
 
     std::optional<ActionsDAG> dag;
     buildKeyDAG(*node.children.front(), dag);
     if (!dag)
-        return;
+        return false;
 
     if (!reading->willOutputEachPartitionThroughSeparatePort()
         && isPartitionKeyFunctionOfKeys(reading->getStorageMetadata()->getPartitionKey(), *dag, limit_by_step->getColumns()))
     {
+        /// The read did not output each partition through a separate port.
         if (reading->requestOutputEachPartitionThroughSeparatePortForLimitBy())
+        {
             limit_by_step->skipStreamMerging();
+            return true;
+        }
     }
+    return false;
 }
 
-void optimizeDistinctPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
+/// Returns true if the read outputs each partition through a separate port.
+bool optimizeDistinctPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
 {
     if (node.children.size() != 1)
-        return;
+        return false;
 
     auto * distinct_step = typeid_cast<DistinctStep *>(node.step.get());
     if (!distinct_step)
-        return;
+        return false;
 
     /// Trigger only on the preliminary DISTINCT, which sits close to the reading and is where we
     /// request per-partition reading. The final DISTINCT is handled separately: once the reading is set to
@@ -237,16 +250,16 @@ void optimizeDistinctPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, co
     /// plan and makes the final DISTINCT skip the cross-stream merge, as long as no intermediate step breaks the
     /// disjointness property.
     if (!distinct_step->isPreliminary())
-        return;
+        return false;
 
     auto * reading = findReadingStep(*node.children.front());
     if (!reading)
-        return;
+        return false;
 
     std::optional<ActionsDAG> dag;
     buildKeyDAG(*node.children.front(), dag);
     if (!dag)
-        return;
+        return false;
 
     /// An empty list of `DISTINCT` columns means all columns of the input.
     const Names keys = distinct_step->getColumnNames().empty() ? distinct_step->getInputHeaders().front()->getNames()
@@ -255,7 +268,10 @@ void optimizeDistinctPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, co
         && isPartitionKeyFunctionOfKeys(reading->getStorageMetadata()->getPartitionKey(), *dag, keys))
     {
         reading->requestOutputEachPartitionThroughSeparatePortForDistinct();
+        /// The read did not output each partition through a separate port.
+        return reading->willOutputEachPartitionThroughSeparatePort();
     }
+    return false;
 }
 
 /// The reading whose partitions can each be processed by a separate window for the sorting at `node`, or nullptr.
@@ -305,10 +321,16 @@ static ReadFromMergeTree * findReadingForWindowPerPartition(QueryPlan::Node & no
     return reading;
 }
 
-void optimizeWindowPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
+/// Returns true if the read outputs each partition through a separate port.
+bool optimizeWindowPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
 {
     if (auto * reading = findReadingForWindowPerPartition(node))
+    {
         reading->requestOutputEachPartitionThroughSeparatePortForWindow();
+        /// `findReadingForWindowPerPartition` returns only a read that did not output each partition through a separate port.
+        return reading->willOutputEachPartitionThroughSeparatePort();
+    }
+    return false;
 }
 
 bool canOptimizeWindowPerPartition(QueryPlan::Node & node)
@@ -317,37 +339,40 @@ bool canOptimizeWindowPerPartition(QueryPlan::Node & node)
     return reading && reading->canOutputEachPartitionThroughSeparatePortForWindow();
 }
 
-void optimizeCreatingSetPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
+/// Returns true if the read outputs each partition through a separate port.
+bool optimizeCreatingSetPerPartition(QueryPlan::Node & node, QueryPlan::Nodes &, const QueryPlanOptimizationSettings & /*optimization_settings*/)
 {
     if (node.children.size() != 1)
-        return;
+        return false;
 
     auto * creating_set_step = typeid_cast<CreatingSetStep *>(node.step.get());
     if (!creating_set_step)
-        return;
+        return false;
 
     /// GLOBAL IN: the set-filling transform also copies every consumed row into an external temporary
     /// table under the `max_{rows,bytes}_to_transfer` limits. Pre-deduplication would change the table
     /// contents and what those limits count.
     if (creating_set_step->usesExternalTable())
-        return;
+        return false;
 
     auto & child = *node.children.front();
     auto * reading = findReadingStep(child);
     if (!reading)
-        return;
+        return false;
 
     const Names key_names = child.step->getOutputHeader()->getNames();
 
     std::optional<ActionsDAG> dag;
     buildKeyDAG(child, dag);
     if (!dag)
-        return;
+        return false;
 
     if (!reading->willOutputEachPartitionThroughSeparatePort()
         && isPartitionKeyFunctionOfKeys(reading->getStorageMetadata()->getPartitionKey(), *dag, key_names))
     {
-        reading->requestOutputEachPartitionThroughSeparatePortForCreatingSet();
+        /// The read did not output each partition through a separate port.
+        return reading->requestOutputEachPartitionThroughSeparatePortForCreatingSet();
     }
+    return false;
 }
 }

@@ -57,6 +57,8 @@ public:
         limit = limit_value;
     }
 
+    [[nodiscard]] const std::optional<size_t> & getLimit() const { return limit; }
+
     /// Apply filters that can optimize reading from storage.
     void applyFilters()
     {

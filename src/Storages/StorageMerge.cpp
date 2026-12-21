@@ -1269,13 +1269,15 @@ void ReadFromMerge::addFilter(FilterDAGInfo filter)
 /// query is pushed *into* the child plan, above the child read, where `PrefetchingConcatProcessor`
 /// would collapse the streams and serialize it. The outer pass cannot see those steps - it only sees
 /// `ReadFromMerge` - so the check has to happen here.
-static void preferMultipleStreamsForResidualCPUWork(QueryPlan::Node * node, bool passed_residual_cpu_step)
+/// Returns whether a reading step did not prefer multiple streams before.
+static bool preferMultipleStreamsForResidualCPUWork(QueryPlan::Node * node, bool passed_residual_cpu_step)
 {
     if (auto * read_from_merge_tree = typeid_cast<ReadFromMergeTree *>(node->step.get()))
     {
-        if (passed_residual_cpu_step)
-            read_from_merge_tree->setPreferMultipleStreams();
-        return;
+        if (!passed_residual_cpu_step || read_from_merge_tree->getPreferMultipleStreams())
+            return false;
+        read_from_merge_tree->setPreferMultipleStreams();
+        return true;
     }
 
     /// Unlike `findReadingStep`, a non-trivial `ExpressionStep` is NOT counted here: only filters
@@ -1294,15 +1296,17 @@ static void preferMultipleStreamsForResidualCPUWork(QueryPlan::Node * node, bool
     /// belong to it, but for any other step with several children (a set-creating step, a join) only
     /// the first one does: the others build sets or the right side of a join from unrelated reads,
     /// which the residual work of the main pipeline does not run on.
+    bool changed = false;
     if (typeid_cast<UnionStep *>(node->step.get()))
     {
         for (auto * child : node->children)
-            preferMultipleStreamsForResidualCPUWork(child, passed_residual_cpu_step);
+            changed |= preferMultipleStreamsForResidualCPUWork(child, passed_residual_cpu_step);
     }
     else if (!node->children.empty())
     {
-        preferMultipleStreamsForResidualCPUWork(node->children.front(), passed_residual_cpu_step);
+        changed = preferMultipleStreamsForResidualCPUWork(node->children.front(), passed_residual_cpu_step);
     }
+    return changed;
 }
 
 namespace
@@ -3688,7 +3692,7 @@ void ReadFromMerge::updatePrewhereInfo(const PrewhereInfoPtr & prewhere_info_val
     resetChildPlans();
 }
 
-void ReadFromMerge::setPreferMultipleStreams()
+bool ReadFromMerge::setPreferMultipleStreams()
 {
     filterTablesAndCreateChildrenPlans();
 
@@ -3698,9 +3702,11 @@ void ReadFromMerge::setPreferMultipleStreams()
     /// the ordered pipeline are affected: `preferMultipleStreamsForResidualCPUWork` follows all
     /// branches of a `UnionStep` but only the first child of a join or a set-creating step, so the
     /// build side of a join or the source of a set keeps `PrefetchingConcatProcessor`.
+    bool changed = false;
     for (const auto & child_plan : *child_plans)
         if (child_plan.plan.isInitialized())
-            preferMultipleStreamsForResidualCPUWork(child_plan.plan.getRootNode(), /* passed_residual_cpu_step */ true);
+            changed |= preferMultipleStreamsForResidualCPUWork(child_plan.plan.getRootNode(), /* passed_residual_cpu_step */ true);
+    return changed;
 }
 
 void ReadFromMerge::applyFilters(ActionDAGNodes added_filter_nodes)

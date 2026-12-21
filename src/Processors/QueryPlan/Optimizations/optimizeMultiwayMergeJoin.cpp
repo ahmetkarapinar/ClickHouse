@@ -207,8 +207,9 @@ bool isValidGroup(const Group & group, const Block & output_header)
 /// Replaces a subtree of `full_sorting_merge` INNER ALL joins whose keys are all equal to each other by one
 /// `MultiwayMergeJoinStep` over the inputs of the subtree. The joins are connected through their merge-join
 /// sorts and pure projections, which are dropped; every input keeps its own sort.
-void optimizeMultiwayMergeJoin(QueryPlan::Node & root)
+bool optimizeMultiwayMergeJoin(QueryPlan::Node & root)
 {
+    bool changed = false;
     StackWithMemoryTracking<QueryPlan::Node *> stack;
     stack.push(&root);
 
@@ -243,12 +244,15 @@ void optimizeMultiwayMergeJoin(QueryPlan::Node & root)
                     null_direction);
                 node->step = std::move(multiway_join);
                 node->children = std::move(children);
+                changed = true;
             }
         }
 
         for (auto * child : node->children)
             stack.push(child);
     }
+
+    return changed;
 }
 
 }

@@ -17,23 +17,25 @@ namespace DB::QueryPlanOptimizations
 /// of the following cases is detected:
 /// - The join sits below a LimitStep or SortingStep with a small limit.
 /// - The join sits on the probe side of an immediately following join.
-void optimizeJoinLazyIndexing(QueryPlan::Node & node, QueryPlan::Nodes & /*nodes*/, const QueryPlanOptimizationSettings & settings)
+///
+/// Returns whether lazy columns indexing was turned on for a join that did not have it.
+bool optimizeJoinLazyIndexing(QueryPlan::Node & node, QueryPlan::Nodes & /*nodes*/, const QueryPlanOptimizationSettings & settings)
 {
     auto * limit_step = typeid_cast<LimitStep *>(node.step.get());
     auto * sorting_step = typeid_cast<SortingStep *>(node.step.get());
     auto * join_step = typeid_cast<JoinStep *>(node.step.get());
     if (!limit_step && !sorting_step && !join_step)
-        return;
+        return false;
 
     if (limit_step || sorting_step)
     {
         size_t limit = limit_step ? limit_step->getLimit() : sorting_step->getLimit();
         if (settings.max_limit_for_join_lazy_indexing != 0 && (limit == 0 || limit > settings.max_limit_for_join_lazy_indexing))
-            return;
+            return false;
     }
 
     if (node.children.empty())
-        return;
+        return false;
 
     /// Enable lazy columns indexing on reachable join operators. For joins, check on the probe side only.
     auto * child = node.children.front();
@@ -44,7 +46,12 @@ void optimizeJoinLazyIndexing(QueryPlan::Node & node, QueryPlan::Nodes & /*nodes
         {
             size_t probe_columns = !child->children.empty() ? child->children.front()->step->getOutputHeader()->columns() : 0;
             if (probe_columns >= settings.min_columns_for_join_lazy_indexing)
-                child_join_step->getJoin()->setEnableLazyColumnsIndexing(true);
+            {
+                const auto & child_join = child_join_step->getJoin();
+                const bool was_enabled = child_join->isLazyColumnsIndexingEnabled();
+                child_join->setEnableLazyColumnsIndexing(true);
+                return !was_enabled && child_join->isLazyColumnsIndexingEnabled();
+            }
             break;
         }
 
@@ -54,5 +61,6 @@ void optimizeJoinLazyIndexing(QueryPlan::Node & node, QueryPlan::Nodes & /*nodes
             break;
         child = child->children.front();
     }
+    return false;
 }
 }

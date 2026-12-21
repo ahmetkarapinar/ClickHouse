@@ -98,6 +98,7 @@ public:
     /// Gate the probe-side reads on the build completion seal carrying the given runtime
     /// filter. Set by markSealGatedReading; not serialized (the key is per-plan-build).
     void enableSealGatedProbeReading(const String & runtime_filter_key) { seal_gate = runtime_filter_key; }
+    [[nodiscard]] const std::optional<String> & getSealGateKey() const { return seal_gate; }
 
     /// What the query plan guarantees about the left input streams.
     enum class LeftPipelineOrder : uint8_t
@@ -116,6 +117,7 @@ public:
     /// Keeps only the left pipe layout (`LeftPipelineOrder::KeepLayout`), without any requirement
     /// on the join itself. Does not downgrade an already required order.
     void keepLeftPipelineLayout();
+    [[nodiscard]] LeftPipelineOrder getLeftPipelineOrder() const { return left_pipeline_order; }
 
     [[nodiscard]] bool isOptimized() const { return optimized; }
     void setOptimized() { optimized = true; }

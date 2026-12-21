@@ -88,33 +88,34 @@ size_t primaryKeyPrefixDeterminedByKeys(
     return prefix_size;
 }
 
-void tryReadWindowByLayers(QueryPlan::Node & node)
+/// Returns true if it split the read into layers.
+bool tryReadWindowByLayers(QueryPlan::Node & node)
 {
     if (node.children.size() != 1)
-        return;
+        return false;
 
     auto * sorting = typeid_cast<SortingStep *>(node.step.get());
     if (!sorting || sorting->getType() != SortingStep::Type::FinishSorting || !sorting->hasPartitions()
         || sorting->isSortingForMergeJoin() || sorting->getLimit() != 0 || sorting->hasLimitByHint())
-        return;
+        return false;
 
     std::optional<ActionsDAG> dag;
     auto * reading = findReading(*node.children.front(), dag);
     /// Every layer reads its parts in the stored order of the key (see `ReadFromMergeTree::readByLayers`).
     if (!reading || !reading->getInputOrder() || reading->getInputOrder()->direction != 1)
-        return;
+        return false;
 
     /// The same restrictions as for the join by primary key ranges (`optimizeJoinByShards`).
     if (reading->isQueryWithFinal() || reading->isParallelReadingEnabled() || reading->isParallelReadingFromReplicas()
         || reading->getDistributedReadBucketCount() > 0 || reading->willOutputEachPartitionThroughSeparatePort())
-        return;
+        return false;
 
     const size_t num_layers = reading->getNumStreams();
     if (num_layers <= 1)
-        return;
+        return false;
 
     if (dag->hasStatefulFunctions() || dag->hasNonDeterministic())
-        return;
+        return false;
 
     /// Only the `PARTITION BY` columns that are columns of the table are used to prove that a window partition lies in
     /// one layer. A function of the query is matched with a function of the key by its name, arguments and type, which
@@ -130,7 +131,7 @@ void tryReadWindowByLayers(QueryPlan::Node & node)
             table_column_keys.push_back(name);
     }
     if (table_column_keys.empty())
-        return;
+        return false;
 
     bool in_reverse_order = false;
     size_t prefix_size = primaryKeyPrefixDeterminedByKeys(*reading, *dag, table_column_keys, in_reverse_order);
@@ -140,11 +141,11 @@ void tryReadWindowByLayers(QueryPlan::Node & node)
     /// the last row of a block). A longer prefix would let rows of other layers through.
     prefix_size = std::min(prefix_size, reading->getInputOrder()->used_prefix_of_sorting_key_size);
     if (prefix_size == 0)
-        return;
+        return false;
 
     auto analysis_result = reading->getOrCreateAnalyzedResult();
     if (!analysis_result->split_parts.layers.empty())
-        return;
+        return false;
 
     analysis_result->split_parts = splitIntersectingPartsRangesIntoLayers(
         analysis_result->parts_with_ranges, num_layers, prefix_size, in_reverse_order, getLogger("optimizeWindowByLayers"));
@@ -152,15 +153,20 @@ void tryReadWindowByLayers(QueryPlan::Node & node)
 
     /// Every layer is merged by itself, without the virtual rows of a merge across all the parts.
     reading->resetVirtualRowConversions();
+    /// The sorting was `FinishSorting`.
     sorting->convertToPartitionedFinishSorting();
+    return true;
 }
 
 }
 
-void optimizeWindowByLayers(QueryPlan::Node & root)
+/// Returns true if it split a read into layers.
+bool optimizeWindowByLayers(QueryPlan::Node & root)
 {
+    bool changed = false;
     Stack stack;
-    traverseQueryPlan(stack, root, [](QueryPlan::Node & node) { tryReadWindowByLayers(node); });
+    traverseQueryPlan(stack, root, [&changed](QueryPlan::Node & node) { changed |= tryReadWindowByLayers(node); });
+    return changed;
 }
 
 }
