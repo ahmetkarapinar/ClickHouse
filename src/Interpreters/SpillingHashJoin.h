@@ -148,6 +148,7 @@ public:
     void runPostBuildPhase() override;
 
     void setEnableLazyColumnsIndexing(bool value) override;
+    bool isLazyColumnsIndexingEnabled() const override;
 
 private:
     SpillableAdapter<SpillingHashJoin> spillable{*this};

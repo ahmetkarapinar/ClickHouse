@@ -78,7 +78,8 @@ static bool isOrderPreservingJoinStep(const IQueryPlanStep & step)
 /// reading step does not get that signal, so we propagate it here by descending through
 /// order-preserving steps (into every branch of a `UnionStep`, and into the probe side of an
 /// order-preserving join) to the reading steps.
-void preferMultipleStreamsForReadingBelow(QueryPlan::Node * node)
+/// Returns true if a reading step did not prefer multiple streams before.
+bool preferMultipleStreamsForReadingBelow(QueryPlan::Node * node)
 {
     while (node)
     {
@@ -86,19 +87,17 @@ void preferMultipleStreamsForReadingBelow(QueryPlan::Node * node)
 
         if (auto * reading = typeid_cast<ReadFromMergeTree *>(step))
         {
+            const bool changed = !reading->getPreferMultipleStreams();
             reading->setPreferMultipleStreams();
-            return;
+            return changed;
         }
 
         /// A `Merge` table hides the actual reads inside child plans - forward the opt-out to them.
         if (auto * merge = typeid_cast<ReadFromMerge *>(step))
-        {
-            merge->setPreferMultipleStreams();
-            return;
-        }
+            return merge->setPreferMultipleStreams();
 
         if (node->children.empty())
-            return;
+            return false;
 
         /// A set-building step keeps the main pipeline in `children.front()` and adds one more child
         /// per set subquery, so it usually has several children. Follow only the main child, the same
@@ -114,9 +113,10 @@ void preferMultipleStreamsForReadingBelow(QueryPlan::Node * node)
         /// to all branches.
         if (typeid_cast<UnionStep *>(step))
         {
+            bool changed = false;
             for (auto * child : node->children)
-                preferMultipleStreamsForReadingBelow(child);
-            return;
+                changed |= preferMultipleStreamsForReadingBelow(child);
+            return changed;
         }
 
         /// A `JoinStep` or a `FilledJoinStep` that keeps the order of its probe side runs one
@@ -130,7 +130,7 @@ void preferMultipleStreamsForReadingBelow(QueryPlan::Node * node)
         }
 
         if (node->children.size() != 1)
-            return;
+            return false;
 
         /// Only descend through steps that keep a single underlying reading pipeline
         /// and preserve its per-stream order, mirroring `findReadingStep` in `optimizeReadInOrder`.
@@ -138,10 +138,11 @@ void preferMultipleStreamsForReadingBelow(QueryPlan::Node * node)
             && !typeid_cast<FilterStep *>(step)
             && !typeid_cast<ArrayJoinStep *>(step)
             && !typeid_cast<DistinctStep *>(step))
-            return;
+            return false;
 
         node = node->children.front();
     }
+    return false;
 }
 
 /// A full sorting merge join emits its result in the order of one of its sorted inputs: `MergeJoinAlgorithm`
@@ -253,7 +254,9 @@ static SortingProperty applyOrderToJoin(const JoinStep & join_step, const Sortin
     return {std::move(sort_description), SortingProperty::SortScope::Stream};
 }
 
-static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * properties, const QueryPlanOptimizationSettings & optimization_settings)
+/// Sets `changed` to true if it changed a step.
+static SortingProperty applyOrder(
+    QueryPlan::Node * parent, SortingProperty * properties, const QueryPlanOptimizationSettings & optimization_settings, bool & changed)
 {
     if (const auto * source_step = dynamic_cast<const ISourceStep*>(parent->step.get()))
         return {source_step->getSortDescription(), SortingProperty::SortScope::Stream};
@@ -269,7 +272,7 @@ static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * pr
 
     if (auto * mergine_aggeregated = typeid_cast<MergingAggregatedStep *>(parent->step.get()))
     {
-        enableMemoryBoundMerging(*parent);
+        changed |= enableMemoryBoundMerging(*parent);
 
         auto sort_description = mergine_aggeregated->getSortDescription();
         if (!sort_description.empty())
@@ -285,14 +288,17 @@ static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * pr
             (properties->sort_scope == SortingProperty::SortScope::Global
             || (distinct_step->isPreliminary() && properties->sort_scope == SortingProperty::SortScope::Stream)))
         {
-            distinct_step->applyOrder(getCollationAwareSortPrefixInColumns(
-                properties->sort_description, distinct_step->getColumnNames(), *distinct_step->getInputHeaders().front()));
+            auto distinct_order = getCollationAwareSortPrefixInColumns(
+                properties->sort_description, distinct_step->getColumnNames(), *distinct_step->getInputHeaders().front());
+            /// The sort description of the step was empty.
+            changed |= !distinct_order.empty();
+            distinct_step->applyOrder(std::move(distinct_order));
 
             /// Only preliminary distinct performs per-stream deduplication. A final distinct merges
             /// its input into one stream, so keeping the read parallel would only disable the
             /// `PrefetchingConcatProcessor` fast path without preserving parallel work.
             if (distinct_step->isPreliminary())
-                preferMultipleStreamsForReadingBelow(parent);
+                changed |= preferMultipleStreamsForReadingBelow(parent);
         }
 
         /// Distinct never breaks global order: the steps above may rely on it, so the final `DISTINCT`,
@@ -302,7 +308,10 @@ static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * pr
         if (properties->sort_scope == SortingProperty::SortScope::Global)
         {
             if (!distinct_step->isPreliminary() && !properties->sort_description.empty())
+            {
+                changed |= !distinct_step->preservesInputOrder();
                 distinct_step->preserveInputOrder();
+            }
             return *properties;
         }
 
@@ -343,8 +352,12 @@ static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * pr
             /// Convert Sorting to FinishSorting based on plan's sorting properties.
             auto common_prefix = commonPrefix(properties->sort_description, sorting_step->getSortDescription());
             if (!common_prefix.empty())
+            {
                 /// Buffering is useful for reading from MergeTree, and it is applied in optimizeReadInOrder only.
                 sorting_step->convertToFinishSorting(common_prefix, /*use_buffering*/ false, false);
+                /// The sorting was `Full`.
+                changed = true;
+            }
         }
 
         /// A partitioned `FinishSorting` scatters its merged stream into the window partitions and streams the
@@ -367,7 +380,10 @@ static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * pr
         auto prefix = getCollationAwareSortPrefixInColumns(
             properties->sort_description, limit_by_step->getColumns(), *limit_by_step->getInputHeaders().front());
         if (prefix.size() == limit_by_step->getColumns().size())
+        {
+            changed |= limit_by_step->getSortedColumnsDescription() != prefix;
             limit_by_step->applyOrder(prefix);
+        }
 
         /// `LIMIT BY` never breaks global order: the steps above may rely on it, so a spilling `LIMIT BY` has to
         /// restore the order after the spill (see `LimitByStep::preserveInputOrder`). An empty description
@@ -375,7 +391,10 @@ static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * pr
         /// is kept: this description lacks the columns that the steps below drop, so restoring by it alone
         /// could break the requested order, while restoring the recorded order also keeps this one.
         if (!properties->sort_description.empty() && !limit_by_step->preservesInputOrder())
+        {
             limit_by_step->preserveInputOrder(properties->sort_description);
+            changed = true;
+        }
 
         return std::move(*properties);
     }
@@ -388,7 +407,10 @@ static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * pr
         auto prefix = getCollationAwareSortPrefixInColumns(
             properties->sort_description, negative_limit_by_step->getColumns(), *negative_limit_by_step->getInputHeaders().front());
         if (prefix.size() == negative_limit_by_step->getColumns().size())
+        {
+            changed |= negative_limit_by_step->getSortedColumnsDescription() != prefix;
             negative_limit_by_step->applyOrder(prefix);
+        }
 
         return std::move(*properties);
     }
@@ -444,6 +466,7 @@ static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * pr
             /// (which may convert Sorting to FinishSorting or enable DISTINCT-in-order).
             /// Narrowing the union pipeline would concatenate sorted streams and silently
             /// invalidate this property, so forbid it.
+            changed |= union_step->isNarrowingAllowed();
             union_step->disableNarrowing();
 
             /// `UnionStep` concatenates child pipelines without a sorted merge, so with multiple
@@ -456,8 +479,10 @@ static SortingProperty applyOrder(QueryPlan::Node * parent, SortingProperty * pr
     return {};
 }
 
-void applyOrder(const QueryPlanOptimizationSettings & optimization_settings, QueryPlan::Node & root)
+/// Returns true if it changed a step.
+bool applyOrder(const QueryPlanOptimizationSettings & optimization_settings, QueryPlan::Node & root)
 {
+    bool changed = false;
     Stack stack;
     stack.push_back({.node = &root});
 
@@ -481,10 +506,12 @@ void applyOrder(const QueryPlanOptimizationSettings & optimization_settings, Que
         stack.pop_back();
 
         auto it = properties.begin() + (properties.size() - node->children.size());
-        auto property = applyOrder(node, (it == properties.end()) ? nullptr : &*it, optimization_settings);
+        auto property = applyOrder(node, (it == properties.end()) ? nullptr : &*it, optimization_settings, changed);
         properties.erase(it, properties.end());
         properties.push_back(std::move(property));
     }
+
+    return changed;
 }
 
 }

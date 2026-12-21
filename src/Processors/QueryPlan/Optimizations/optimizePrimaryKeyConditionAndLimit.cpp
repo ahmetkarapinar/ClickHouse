@@ -15,13 +15,16 @@
 namespace DB::QueryPlanOptimizations
 {
 
-void optimizePrimaryKeyConditionAndLimit(const Stack & stack)
+/// Returns whether a filter or a limit was pushed into the read at the top of `stack`, or the read deferred a filter after `FINAL`.
+bool optimizePrimaryKeyConditionAndLimit(const Stack & stack)
 {
     const auto & frame = stack.back();
 
     auto * source_step_with_filter = dynamic_cast<SourceStepWithFilterBase *>(frame.node->step.get());
     if (!source_step_with_filter)
-        return;
+        return false;
+
+    bool changed = false;
 
     /// Collect ExpressionStep DAGs encountered while walking up the plan.
     /// When a filter references columns produced by expressions (e.g., ALIAS
@@ -49,11 +52,17 @@ void optimizePrimaryKeyConditionAndLimit(const Stack & stack)
     /// The index must not skip the rows that a stateful function sees before a filter or in the filter's own expression.
     bool has_stateful_below = hasRowDependentFilters(*source_step_with_filter);
     if (storage_row_level_filter && !has_stateful_below)
+    {
         source_step_with_filter->addFilter(storage_row_level_filter->actions.clone(), storage_row_level_filter->column_name);
+        changed = true;
+    }
     if (storage_prewhere_info)
     {
         if (!has_stateful_below)
+        {
             source_step_with_filter->addFilter(storage_prewhere_info->prewhere_actions.clone(), storage_prewhere_info->prewhere_column_name);
+            changed = true;
+        }
         /// Prewhere and filters may also compute columns that the steps above refer to.
         expression_dags.push_back(&storage_prewhere_info->prewhere_actions);
     }
@@ -65,6 +74,7 @@ void optimizePrimaryKeyConditionAndLimit(const Stack & stack)
             if (has_stateful_below || hasRowDependentFunctions(filter_step->getExpression()))
                 break;
             source_step_with_filter->addFilter(compose(filter_step->getExpression().clone()), filter_step->getFilterColumnName());
+            changed = true;
             expression_dags.push_back(&filter_step->getExpression());
         }
         else if (auto * limit_step = typeid_cast<LimitStep *>(iter->node->step.get()))
@@ -73,12 +83,21 @@ void optimizePrimaryKeyConditionAndLimit(const Stack & stack)
             if (array_join_dags.empty())
             {
                 if (auto rows_to_read = limit_step->getLimitWithOffset())
+                {
+                    const auto previous_limit = source_step_with_filter->getLimit();
                     source_step_with_filter->setLimit(*rows_to_read);
+                    changed = changed || source_step_with_filter->getLimit() != previous_limit;
+                }
 
                 /// `LIMIT 0` takes no row unless it reads till end, for totals or `exact_rows_before_limit`.
                 if (limit_step->getLimitWithOffset() == 0 && !limit_step->alwaysReadTillEnd())
+                {
                     if (auto * read_from_merge_tree = typeid_cast<ReadFromMergeTree *>(source_step_with_filter))
+                    {
+                        changed = changed || !read_from_merge_tree->isNoRowsNeeded();
                         read_from_merge_tree->setNoRowsNeeded();
+                    }
+                }
             }
             break;
         }
@@ -112,6 +131,7 @@ void optimizePrimaryKeyConditionAndLimit(const Stack & stack)
                 if (has_stateful_below || hasRowDependentFunctions(*element_filter))
                     break;
                 source_step_with_filter->addFilter(compose(element_filter->clone()), array_join_step->getElementFilterColumnName());
+                changed = true;
             }
         }
         else if (auto * object_filter_step = typeid_cast<ObjectFilterStep *>(iter->node->step.get()))
@@ -120,6 +140,7 @@ void optimizePrimaryKeyConditionAndLimit(const Stack & stack)
             if (!array_join_dags.empty() || has_stateful_below || hasRowDependentFunctions(object_filter_step->getExpression()))
                 break;
             source_step_with_filter->addFilter(object_filter_step->getExpression().clone(), object_filter_step->getFilterColumnName());
+            changed = true;
         }
         else
         {
@@ -127,7 +148,18 @@ void optimizePrimaryKeyConditionAndLimit(const Stack & stack)
         }
     }
 
+    /// With `FINAL`, `applyFilters` of `ReadFromMergeTree` may defer the row policy and `PREWHERE` past deduplication.
+    auto * read_from_merge_tree = typeid_cast<ReadFromMergeTree *>(source_step_with_filter);
+    const auto previous_deferred_row_level_filter = read_from_merge_tree ? read_from_merge_tree->getDeferredRowLevelFilter() : nullptr;
+    const auto previous_deferred_prewhere_info = read_from_merge_tree ? read_from_merge_tree->getDeferredPrewhereInfo() : nullptr;
+
     source_step_with_filter->applyFilters();
+
+    if (read_from_merge_tree)
+        changed = changed || read_from_merge_tree->getDeferredRowLevelFilter() != previous_deferred_row_level_filter
+            || read_from_merge_tree->getDeferredPrewhereInfo() != previous_deferred_prewhere_info;
+
+    return changed;
 }
 
 }

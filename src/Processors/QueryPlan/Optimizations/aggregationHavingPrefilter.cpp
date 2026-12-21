@@ -97,8 +97,9 @@ bool boundKeepsEverything(Op op, UInt64 threshold)
 
 /// A `FilterStep` directly above a final aggregation is HAVING, QUALIFY or an outer WHERE, all of which are
 /// per-group. This pass reads the settled plan, so that filter is the one that will execute.
+/// Sets `changed` if it enables the pre-filter.
 size_t tryPushHavingPrefilterIntoAggregation(
-    QueryPlan::Node * parent_node, QueryPlan::Nodes &, const Optimization::ExtraSettings & settings)
+    QueryPlan::Node * parent_node, QueryPlan::Nodes &, const Optimization::ExtraSettings & settings, bool * changed)
 {
     /// A serialized or distributed plan does not carry these fields to whoever executes it.
     if (settings.make_distributed_plan || settings.serialize_query_plan)
@@ -181,6 +182,8 @@ size_t tryPushHavingPrefilterIntoAggregation(
                 break;
 
             aggregating->enableHavingPrefilter(op, threshold, i);
+            if (changed)
+                *changed = true;
             return 0;
         }
     }

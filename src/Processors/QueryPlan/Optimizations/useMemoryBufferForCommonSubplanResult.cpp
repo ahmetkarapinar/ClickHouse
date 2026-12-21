@@ -21,11 +21,12 @@ extern const int LOGICAL_ERROR;
 namespace QueryPlanOptimizations
 {
 
-void useMemoryBufferForCommonSubplanResult(QueryPlan::Node & node, const QueryPlanOptimizationSettings & settings)
+/// Returns whether a reference to a common subplan was replaced by a read of its result buffer.
+bool useMemoryBufferForCommonSubplanResult(QueryPlan::Node & node, const QueryPlanOptimizationSettings & settings)
 {
     auto * subplan_reference = typeid_cast<CommonSubplanReferenceStep *>(node.step.get());
     if (!subplan_reference)
-        return;
+        return false;
 
     auto * subplan_reference_root = subplan_reference->getSubplanReferenceRoot();
     auto * common_subplan = typeid_cast<CommonSubplanStep *>(subplan_reference_root->step.get());
@@ -46,6 +47,7 @@ void useMemoryBufferForCommonSubplanResult(QueryPlan::Node & node, const QueryPl
         subplan_reference_root->step->getOutputHeader(),
         std::move(columns_to_use),
         common_buffer);
+    return true;
 }
 
 }

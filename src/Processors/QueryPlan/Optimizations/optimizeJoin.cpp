@@ -214,7 +214,8 @@ struct RuntimeHashStatisticsContext
     }
 };
 
-bool optimizeJoinLegacy(QueryPlan::Node & node, QueryPlan::Nodes & /*nodes*/, const QueryPlanOptimizationSettings & optimization_settings)
+bool optimizeJoinLegacy(
+    QueryPlan::Node & node, QueryPlan::Nodes & /*nodes*/, const QueryPlanOptimizationSettings & optimization_settings, bool * changed)
 {
     auto * join_step = typeid_cast<JoinStep *>(node.step.get());
     if (!join_step || node.children.size() != 2 || join_step->isOptimized())
@@ -286,6 +287,8 @@ bool optimizeJoinLegacy(QueryPlan::Node & node, QueryPlan::Nodes & /*nodes*/, co
     }
 
     join_step->setJoin(std::move(updated_join), /* swap_streams= */ true);
+    if (changed)
+        *changed = true;
 
     return true;
 }
@@ -458,7 +461,7 @@ static void uniteGraphs(QueryGraphBuilder & lhs, QueryGraphBuilder rhs)
 
 void buildQueryGraph(QueryGraphBuilder & query_graph, QueryPlan::Node & node, QueryPlan::Nodes & nodes, int join_steps_limit);
 
-void optimizeJoinLogicalImpl(JoinStepLogical * join_step, QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
+bool optimizeJoinLogicalImpl(JoinStepLogical * join_step, QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
 
 constexpr bool isInnerOrCross(JoinKind kind)
 {
@@ -1852,11 +1855,11 @@ static bool joinGraphHasOverlappingColumnNames(
     return false;
 }
 
-void markJoinInputsSortedByKey(QueryPlan::Node & node)
+bool markJoinInputsSortedByKey(QueryPlan::Node & node)
 {
     auto * join_step = typeid_cast<JoinStepLogical *>(node.step.get());
     if (!join_step || node.children.size() != 2)
-        return;
+        return false;
 
     /// Whether the input can be read in the order of its column: the sorting key of its table starts with it, possibly after
     /// columns that a filter fixes.
@@ -1886,26 +1889,30 @@ void markJoinInputsSortedByKey(QueryPlan::Node & node)
             && rhs.getNode()->type == ActionsDAG::ActionType::INPUT
             && is_sorted_by(*node.children[0], lhs.getColumnName()) && is_sorted_by(*node.children[1], rhs.getColumnName()))
         {
+            bool was_sorted_by_key = join_step->inputsSortedByKey();
             join_step->setInputsSortedByKey(true);
-            return;
+            return !was_sorted_by_key;
         }
     }
+    return false;
 }
 
-void optimizeJoinLogical(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
+bool optimizeJoinLogical(QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
 {
     auto * join_step = typeid_cast<JoinStepLogical *>(node.step.get());
     if (!join_step || join_step->isOptimized())
-        return;
+        return false;
 
     if (node.children.size() != 2)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "JoinStepLogical should have exactly 2 children, but has {}", node.children.size());
 
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::JoinOptimizeMicroseconds);
-    optimizeJoinLogicalImpl(join_step, node, nodes, optimization_settings);
+    return optimizeJoinLogicalImpl(join_step, node, nodes, optimization_settings);
 }
 
-void optimizeJoinLogicalImpl(JoinStepLogical * join_step, QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
+/// Returns whether the join was rebuilt in the chosen order. Marking the join optimized does not count,
+/// nor does optimizing the sub-plans of `JoinStepLogicalLookup` inputs (separate plans).
+bool optimizeJoinLogicalImpl(JoinStepLogical * join_step, QueryPlan::Node & node, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
 {
     for (auto * child : node.children)
     {
@@ -1926,7 +1933,7 @@ void optimizeJoinLogicalImpl(JoinStepLogical * join_step, QueryPlan::Node & node
     )
     {
         join_step->setOptimized();
-        return;
+        return false;
     }
 
     int query_graph_size_limit = safe_cast<int>(optimization_settings.query_plan_optimize_join_order_limit);
@@ -1965,7 +1972,7 @@ void optimizeJoinLogicalImpl(JoinStepLogical * join_step, QueryPlan::Node & node
             optimization_settings.merge_expression_into_join, reorder_semi_anti))
     {
         join_step->setOptimized();
-        return;
+        return false;
     }
 
     QueryGraphBuilder query_graph_builder(optimization_settings, node, join_step->getJoinSettings(), join_step->getSortingSettings());
@@ -1988,6 +1995,7 @@ void optimizeJoinLogicalImpl(JoinStepLogical * join_step, QueryPlan::Node & node
             nullptr);
         makeExpressionNodeOnTopOf(node, std::move(converting_dag), nodes, makeDescription("Convert reordered join output"));
     }
+    return true;
 }
 
 }

@@ -74,8 +74,10 @@ static bool expressionPreservesSortColumns(const ExpressionStep & expression, co
 /// For LimitStep → SortingStep → AggregatingStep(in-order) where the sort
 /// description is a prefix of the aggregation's group-by sort description,
 /// push the limit into the aggregation step to enable early termination.
-void optimizeLimitForAggregationInOrder(QueryPlan::Node & root)
+/// Returns true if it set a limit hint.
+bool optimizeLimitForAggregationInOrder(QueryPlan::Node & root)
 {
+    bool changed = false;
     Stack stack;
     stack.push_back({.node = &root});
 
@@ -141,7 +143,10 @@ void optimizeLimitForAggregationInOrder(QueryPlan::Node & root)
                 /// Use the smallest limit if multiple LimitSteps point to the same AggregatingStep.
                 size_t current_hint = aggregating_step->getLimitHint();
                 if (!current_hint || limit < current_hint)
+                {
                     aggregating_step->setLimitHint(limit, sort_desc.size());
+                    changed = true;
+                }
                 break;
             }
 
@@ -159,6 +164,8 @@ void optimizeLimitForAggregationInOrder(QueryPlan::Node & root)
             current = current->children[0];
         }
     }
+
+    return changed;
 }
 
 }

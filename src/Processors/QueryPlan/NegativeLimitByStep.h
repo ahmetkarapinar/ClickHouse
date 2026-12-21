@@ -31,6 +31,8 @@ public:
     [[nodiscard]] const Names & getColumns() const { return columns; }
 
     void applyOrder(const SortDescription & sort_description);
+    /// The order set by `applyOrder`, empty if none.
+    [[nodiscard]] const SortDescription & getSortedColumnsDescription() const { return sorted_columns_descr; }
 
 private:
     void updateOutputHeader() override

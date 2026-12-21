@@ -390,7 +390,8 @@ bool optimizePrewhere(
     QueryPlan::Node & parent_node,
     const bool remove_unused_columns,
     const bool suppress_for_vector_search,
-    const FindSingleNodeRead * find_single_node_read)
+    const FindSingleNodeRead * find_single_node_read,
+    bool * changed)
 {
     /// Assume that there are at least 2 nodes:
     /// 1. FilterNode - parent_node
@@ -691,6 +692,8 @@ bool optimizePrewhere(
     }
 
     source_step_with_filter->updatePrewhereInfo(prewhere_info);
+    if (changed)
+        *changed = true;
 
     QueryPlanStepPtr new_step;
     if (!fully_moved_to_prewhere)
