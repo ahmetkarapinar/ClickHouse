@@ -102,7 +102,8 @@ bool planReadsFromOtherReplicas(QueryPlan::Node & root)
 {
     bool found = false;
     Stack stack;
-    traverseQueryPlan(stack, root, [&](const auto & frame_node) { found |= isReadFromOtherReplicas(*frame_node.step); });
+    traverseQueryPlan(
+        stack, root, OptimizationSnapshots::none(), [&](const auto & frame_node) { found |= isReadFromOtherReplicas(*frame_node.step); });
     return found;
 }
 
@@ -308,6 +309,7 @@ std::pair<QueryPlan::Node *, size_t> findCorrespondingNodeInSingleNodePlan(
         traverseQueryPlan(
             traversal_stack,
             single_replica_plan_root,
+            OptimizationSnapshots::none(),
             [&](auto & frame_node)
             {
                 if (!matched_node && key_of(frame_node) == *wanted_hash)
@@ -544,6 +546,7 @@ QueryPlan::Node * findNodeOfStep(QueryPlan::Node & root, const IQueryPlanStep & 
     traverseQueryPlan(
         stack,
         root,
+        OptimizationSnapshots::none(),
         [&](auto & frame_node)
         {
             if (frame_node.step.get() == &step)
@@ -564,6 +567,7 @@ ReadFromMergeTree * findCoordinatedReadByHash(QueryPlan::Node & boundary, UInt64
     traverseQueryPlan(
         stack,
         boundary,
+        OptimizationSnapshots::none(),
         [&](auto & frame_node)
         {
             auto * read = typeid_cast<ReadFromMergeTree *>(frame_node.step.get());
@@ -595,6 +599,7 @@ VectorWithMemoryTracking<IQueryPlanStep *> collectReadSteps(QueryPlan::Node & ro
     traverseQueryPlan(
         stack,
         root,
+        OptimizationSnapshots::none(),
         [&](auto & frame_node)
         {
             auto * step = frame_node.step.get();
@@ -611,6 +616,7 @@ VectorWithMemoryTracking<ReadFromMergeTree *> collectReadingSteps(QueryPlan::Nod
     traverseQueryPlan(
         stack,
         root,
+        OptimizationSnapshots::none(),
         [&](auto & frame_node)
         {
             if (auto * reading_step = typeid_cast<ReadFromMergeTree *>(frame_node.step.get()))
@@ -1015,6 +1021,7 @@ void considerEnablingParallelReplicas(
     traverseQueryPlan(
         stack,
         root,
+        OptimizationSnapshots::none(),
         [&](auto & frame_node)
         {
             const bool step_is_supported = frame_node.step->supportsDataflowStatisticsCollection()
@@ -1071,6 +1078,7 @@ void considerEnablingParallelReplicas(
         traverseQueryPlan(
             stack,
             root,
+            OptimizationSnapshots::none(),
             [&](auto & frame_node)
             {
                 /// One qualifying read is enough to keep the plan, and measuring a read runs index
@@ -1695,12 +1703,11 @@ static bool decideAtBoundary(
         /// sort it.
         ///
         /// The decision is read off the step that will actually run on the replicas rather than
-        /// reconstructed from the settings, because the two parallel-replicas implementations turn bucket
-        /// order on under different conditions: the query-based one via the `Planner` (`WithMergeableState`
-        /// plus either `distributed_aggregation_memory_efficient` or
-        /// `enable_memory_bound_merging_of_aggregation_results`), the plan-based one in
-        /// `applyParallelReplicas` (`distributed_aggregation_memory_efficient` alone). Only the replica's
-        /// own step knows which of the two built it.
+        /// reconstructed from the settings: the two parallel-replicas implementations turn bucket order on
+        /// in different places, the query-based one in the `Planner` (`WithMergeableState` plus either
+        /// `distributed_aggregation_memory_efficient` or `enable_memory_bound_merging_of_aggregation_results`)
+        /// and the plan-based one in `applyParallelReplicas`, with the same settings, and only the step knows
+        /// the result.
         const auto * replicas_aggregating = typeid_cast<const AggregatingStep *>(replicas_plan_boundary->step.get());
         const auto * local_aggregating
             = typeid_cast<const AggregatingStep *>(single_replica_plan_boundary->step.get());

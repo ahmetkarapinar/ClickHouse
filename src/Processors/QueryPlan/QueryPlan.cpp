@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/SensitiveDataMasker.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/DequeWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
@@ -29,12 +30,14 @@
 #include <QueryPipeline/receiveExchangeStreams.h>
 #include <Processors/QueryPlan/CommonSubplanReferenceStep.h>
 #include <Processors/QueryPlan/CreatingSetsStep.h>
+#include <Processors/QueryPlan/MaterializingCTEStep.h>
 #include <Processors/QueryPlan/DistributedPlanSets.h>
 #include <Processors/QueryPlan/ExchangeLookup.h>
 #include <Processors/QueryPlan/ExpressionStep.h>
 #include <Processors/QueryPlan/FilterStep.h>
 #include <Processors/QueryPlan/GatherSendStep.h>
 #include <Processors/QueryPlan/IQueryPlanStep.h>
+#include <Processors/QueryPlan/Optimizations/OptimizationSnapshots.h>
 #include <Processors/QueryPlan/Optimizations/Optimizations.h>
 #include <Processors/QueryPlan/Optimizations/Utils.h>
 #include <Processors/QueryPlan/QueryPlan.h>
@@ -552,6 +555,14 @@ static void explainStep(
         description = pretty_description;
     }
 
+    String masked_description;
+    if (options.mask_secrets && max_description_length && description.size() > max_description_length)
+    {
+        /// Masked before it is cut: the masking of the whole output does not find a cut secret.
+        masked_description = description;
+        maskExplainText(masked_description);
+        description = masked_description;
+    }
     if (max_description_length)
         description = description.substr(0, max_description_length);
     if (options.description && !description.empty())
@@ -803,6 +814,7 @@ void QueryPlan::explainPlan(
         .compact = options.compact,
         .pretty = options.pretty,
         .inside_explain_analyze = steps_to_stats != nullptr,
+        .snapshot = options.snapshot,
         .pretty_names = plan_pretty_names ? plan_pretty_names->pretty_names : empty_pretty_names.pretty_names,
         .runtime_filter_names = plan_pretty_names ? plan_pretty_names->runtime_filter_names : empty_pretty_names.runtime_filter_names
     };
@@ -814,6 +826,14 @@ void QueryPlan::explainPlan(
         while (options.actions && settings.compact && node->step->getName() == "Expression" && !node->children.empty())
             node = node->children[0];
         return node;
+    };
+
+    /// A snapshot prints no child plans. Asking for them can make a step build them with the filters it has so far, and
+    /// the optimizations after the snapshot would then use these plans. Printing only the plans built already would count
+    /// their building as a change of the plan, which `EXPLAIN` does not show, as it always builds them.
+    const auto get_child_plans = [&](IQueryPlanStep & step)
+    {
+        return options.snapshot ? QueryPlanRawPtrs{} : step.getChildPlans(/*for_explain=*/ true);
     };
 
     DequeWithMemoryTracking<ExplainPlan::Frame> stack;
@@ -850,7 +870,7 @@ void QueryPlan::explainPlan(
         {
             size_t child_idx = frame.next_child;
 
-            bool has_child_plans_below = !frame.node->step->getChildPlans(/*for_explain=*/ true).empty();
+            bool has_child_plans_below = !get_child_plans(*frame.node->step).empty();
             bool is_last = (frame.next_child + 1) == (frame.node->children.size()) && !has_child_plans_below;
             /// Skip the expression steps if we are in the compact mode
             auto * next_node = skip_expressions(frame.node->children[child_idx]);
@@ -863,7 +883,7 @@ void QueryPlan::explainPlan(
         }
         else
         {
-            auto child_plans = frame.node->step->getChildPlans(/*for_explain=*/ true);
+            auto child_plans = get_child_plans(*frame.node->step);
 
             std::string base_prefix;
             if (options.pretty && !child_plans.empty())
@@ -1068,6 +1088,11 @@ bool QueryPlan::tryMoveRootFilterToPrewhere()
 
 void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_settings)
 {
+    optimize(optimization_settings, OptimizationSnapshots::none());
+}
+
+void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_settings, OptimizationSnapshots & snapshots)
+{
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::QueryPlanOptimizeMicroseconds);
 
     QueryPlanOptimizationSettings effective_settings = optimization_settings;
@@ -1079,10 +1104,13 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     /// it removes redundant sorting steps, but keep underlying expressions,
     /// so "mergeExpressions" optimization handles them afterwards
     if (effective_settings.remove_redundant_sorting)
+    {
         QueryPlanOptimizations::tryRemoveRedundantSorting(root);
+        snapshots.check();
+    }
 
-    QueryPlanOptimizations::optimizeTreeFirstPass(effective_settings, *root, nodes, *this);
-    QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this);
+    QueryPlanOptimizations::optimizeTreeFirstPass(effective_settings, *root, nodes, *this, snapshots);
+    QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this, snapshots);
 
     /// Defer set/CTE expansion: a distributed plan builds the sets on the initiator and ships
     /// their values with the worker tasks, so the non-serializable `CreatingSetsStep` expansion
@@ -1100,9 +1128,15 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     /// in this plan is claimed. `resolveMaterializingCTEs` then only
     /// materializes the CTEs that were not already materialized inplace.
     if (effective_settings.build_sets)
+    {
         QueryPlanOptimizations::addStepsToBuildSets(effective_settings, *this, *root, nodes);
+        snapshots.check();
+    }
     if (effective_settings.materialize_ctes)
+    {
         QueryPlanOptimizations::resolveMaterializingCTEs(effective_settings, *this, *root, nodes);
+        snapshots.check();
+    }
 }
 
 
@@ -1230,7 +1264,7 @@ void QueryPlan::convertToDistributed(const QueryPlanOptimizationSettings & optim
 
         /// Make plan stub that reads from the executor that executes the distributed plan
         Pipe run_distributed_plan(std::make_shared<ReadFromDistributedPlanSource>(
-            result_header, unique_query_id, std::move(distributed_plan), task_to_host_map, cancellation));
+            result_header, unique_query_id, std::move(distributed_plan), task_to_host_map, cancellation, context->getProcessListElement()));
         Pipes pipes;
         pipes.emplace_back(std::move(run_distributed_plan));
 
@@ -1276,6 +1310,11 @@ void QueryPlan::convertToDistributed(const QueryPlanOptimizationSettings & optim
         /// In case of persisted exchange use ConcatProcessor to first execute the whole distributed plan and after that read the result from the file.
         if (final_result_exchange.kind == ExchangeDescription::Kind::Persisted)
             inputs.addTransform(std::make_shared<ConcatProcessor>(inputs.getSharedHeader(), inputs.numOutputPorts()));
+        else
+        {
+            /// The driving source outputs no rows, so a single output keeps the order of the result.
+            inputs.resize(1);
+        }
 
         /// Plan stub that will be used if distributed plan is enabled
         QueryPlan read_from_distributed;
@@ -1529,10 +1568,40 @@ QueryPlan QueryPlan::cloneSubtree(Node * subplan_root, const QueryPlan & source_
     return result;
 }
 
-void QueryPlan::cloneSubplanAndReplace(Node * node_to_replace, Node * subplan_root, Nodes & nodes)
+QueryPlan QueryPlan::cloneSubtreeForShipping(Node * subplan_root, const QueryPlan & source_plan)
+{
+    QueryPlan result;
+    result.nodes.emplace_back(Node{ .step = {}, .children = {} });
+    auto * subplan_copy_root = &result.nodes.back();
+
+    /// Serialization skips these steps, see `QueryPlan::serialize`.
+    const auto skip_delayed_steps = [](const Node & node)
+    {
+        return typeid_cast<const DelayedCreatingSetsStep *>(node.step.get())
+            || typeid_cast<const DelayedMaterializingCTEsStep *>(node.step.get());
+    };
+    cloneSubplanAndReplace(subplan_copy_root, subplan_root, result.nodes, skip_delayed_steps);
+    result.root = subplan_copy_root;
+    result.max_threads = source_plan.max_threads;
+    result.concurrency_control = source_plan.concurrency_control;
+    result.resources.append(source_plan.resources);
+    return result;
+}
+
+void QueryPlan::cloneSubplanAndReplace(
+    Node * node_to_replace, Node * subplan_root, Nodes & nodes, const std::function<bool(const Node &)> & skip_node_predicate)
 {
     if (!subplan_root)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot clone subplan in place because subplan root is null");
+
+    const auto skip_nodes = [&](Node * node)
+    {
+        while (skip_node_predicate && node->children.size() == 1 && skip_node_predicate(*node))
+            node = node->children.front();
+        return node;
+    };
+
+    subplan_root = skip_nodes(subplan_root);
 
     struct Frame
     {
@@ -1572,7 +1641,7 @@ void QueryPlan::cloneSubplanAndReplace(Node * node_to_replace, Node * subplan_ro
         else
         {
             size_t next_child = frame.children.size();
-            auto * child = frame.node->children[next_child];
+            auto * child = skip_nodes(frame.node->children[next_child]);
 
             nodes.emplace_back(Node{ .step = {} });
             nodes.back().children.reserve(child->children.size());

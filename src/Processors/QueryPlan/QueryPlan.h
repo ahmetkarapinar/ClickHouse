@@ -14,6 +14,7 @@
 #include <QueryPipeline/QueryPlanResourceHolder.h>
 #include <Processors/QueryPlan/ExchangeLookup.h>
 #include <Processors/QueryPlan/RuntimeFilterGeometry.h>
+#include <Processors/QueryPlan/WorkerPayload.h>
 #include <Parsers/IAST_fwd.h>
 #include <Common/ListWithMemoryTracking.h>
 
@@ -34,6 +35,7 @@ struct ExplainFormatSettings;
 
 struct PrettyNames;
 struct PrettyNamesPerPlan;
+class OptimizationSnapshots;
 
 class IQueryPlanStep;
 using QueryPlanStepPtr = std::unique_ptr<IQueryPlanStep>;
@@ -95,6 +97,9 @@ struct ExplainPlanOptions
     /// Draw a plan executed by stateless workers as boxes: one box per step, a frame per query fragment, and the
     /// exchanges as edges between the fragments. Not sent to remote shards by `toSettingsChanges`, like `fragments`.
     bool tree = false;
+    /// Set by `EXPLAIN` when the user may not see secrets: the text it cuts or wraps is masked first, because the masking
+    /// of the whole output does not find a cut or wrapped secret.
+    bool mask_secrets = false;
     /// Add input headers to step.
     bool input_headers = false;
     /// Print structure of columns instead of just their names and types.
@@ -114,6 +119,11 @@ struct ExplainPlanOptions
     /// Collect per-processor work intervals during execution to report per-step and per-branch wall time.
     /// Gives access to more elaborative time metrics, affects the performance of a query
     bool time = false;
+    /// Not an option of `EXPLAIN`: set only for the snapshots that `EXPLAIN PLAN optimizations = N` takes during the
+    /// optimization (see `OptimizationSnapshots`). Such a print must not do work that the optimizations after it would
+    /// reuse, and must not depend on whether that work was done, so it leaves out the child plans and the result of the
+    /// index analysis. Not sent to remote shards.
+    bool snapshot = false;
     /// When set, each step is annotated with the hash of the plan node it belongs to. Nothing in a
     /// plan carries these - they come from `calculateHashTableCacheKeys` - so a caller holding them
     /// can hand them over and have the tree `EXPLAIN` already prints do the laying out. Keyed by
@@ -187,6 +197,8 @@ public:
     /// expansion is then left to `convertToDistributed`; a plan that skipped the decision keeps its
     /// `Delayed*` placeholder steps and fails with a logical error when the pipeline is built.
     void optimize(const QueryPlanOptimizationSettings & optimization_settings);
+    /// The same, for `EXPLAIN PLAN optimizations = N`: `snapshots.check` is called after each optimization.
+    void optimize(const QueryPlanOptimizationSettings & optimization_settings, OptimizationSnapshots & snapshots);
 
     /// Makes the filter at the root of the plan the `PREWHERE` of the table that the plan reads, if that table can execute it.
     bool tryMoveRootFilterToPrewhere();
@@ -317,7 +329,15 @@ public:
     /// Same as above, preserving the execution limits and resources from the plan that owns the subtree.
     static QueryPlan cloneSubtree(Node * subplan_root, const QueryPlan & source_plan);
 
-    static void cloneSubplanAndReplace(Node * node_to_replace, Node * subplan_root, Nodes & nodes);
+    /// A copy of the subtree that is only serialized, never optimized or executed: a plan of an `IN` subquery that
+    /// a parallel replicas fragment ships after the plan itself was consumed to build the set. It leaves out the
+    /// steps that serialization skips, `DelayedCreatingSetsStep` and `DelayedMaterializingCTEsStep`: their sets
+    /// and CTEs can be built only once, by the plan that owns them.
+    static QueryPlan cloneSubtreeForShipping(Node * subplan_root, const QueryPlan & source_plan);
+
+    /// `skip_node_predicate`: the clone leaves out a node with one child for which it returns true, and takes its child instead.
+    static void cloneSubplanAndReplace(
+        Node * node_to_replace, Node * subplan_root, Nodes & nodes, const std::function<bool(const Node &)> & skip_node_predicate = {});
 
 private:
     struct SerializationFlags
@@ -487,6 +507,10 @@ struct DistributedQueryStage
     /// The stage only merges and sends a runtime filter (an `rf_merge_*` stage); it produces no
     /// query data. See `waitsForFilterOnlyStages` for whether an executor waits for it.
     bool filter_only = false;
+
+    /// Build the data that the tasks of the stage share on each worker, when the tasks are dispatched.
+    /// Not sent to workers: they get what the builders build.
+    VectorWithMemoryTracking<WorkerPayloadBuilderPtr> worker_payload_builders;
 };
 
 /// A stage that another stage reads from, and the exchange between them.
