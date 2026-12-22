@@ -8,7 +8,7 @@
 #include <QueryPipeline/QueryPipelineBuilder.h>
 #include <Processors/Sources/SourceFromSingleChunk.h>
 #include <DataTypes/DataTypeString.h>
-#include <Interpreters/InDepthNodeVisitor.h>
+#include <Parsers/InDepthNodeVisitor.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/InterpreterSetQuery.h>
 #include <Interpreters/InterpreterInsertQuery.h>
@@ -28,7 +28,7 @@
 #include <Parsers/ASTTablesInSelectQuery.h>
 #include <Parsers/ASTWithAlias.h>
 #include <Parsers/ExpressionListParsers.h>
-#include <Parsers/FunctionParameterValuesVisitor.h>
+#include <Interpreters/FunctionParameterValuesVisitor.h>
 #include <Parsers/FunctionSecretArgumentsFinderAST.h>
 #include <Interpreters/SecretArgumentsRegistry.h>
 #include <Functions/FunctionFactory.h>
@@ -40,10 +40,12 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Storages/StorageView.h>
 #include <TableFunctions/TableFunctionFactory.h>
+#include <IO/WriteBufferFromString.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Processors/QueryPlan/Fragments/FragmentGraph.h>
 #include <Processors/QueryPlan/Fragments/FragmentGraphExplain.h>
 #include <Processors/QueryPlan/IQueryPlanStep.h>
+#include <Processors/QueryPlan/Optimizations/OptimizationSnapshots.h>
 #include <Processors/QueryPlan/Optimizations/QueryPlanOptimizationSettings.h>
 #include <Processors/QueryPlan/BuildQueryPipelineSettings.h>
 #include <Processors/QueryPlan/ArrayJoinStep.h>
@@ -662,6 +664,8 @@ struct QueryPlanSettings
     bool optimize = true;
     bool keep_logical_steps = false;
     bool json = false;
+    /// Show the plan after the first N query plan optimizations (see `OptimizationSnapshots`); not set if negative.
+    Int64 optimizations = -1;
 
     constexpr static char name[] = "PLAN";
 
@@ -687,7 +691,10 @@ struct QueryPlanSettings
             {"estimates", query_plan_options.estimates},
     };
 
-    std::unordered_map<std::string, std::reference_wrapper<Int64>> integer_settings;
+    std::unordered_map<std::string, std::reference_wrapper<Int64>> integer_settings =
+    {
+            {"optimizations", optimizations},
+    };
 };
 
 struct QueryPipelineSettings
@@ -874,6 +881,10 @@ ExplainSettings<Settings> checkAndGetSettings(const ASTPtr & ast_settings, bool 
         else
         {
             auto value = change.value.safeGet<UInt64>();
+            /// Above the `Int64` maximum, `optimizations` would become negative, which means that it is not set.
+            if (change.name == "optimizations" && value > static_cast<UInt64>(std::numeric_limits<Int64>::max()))
+                throw Exception(ErrorCodes::INVALID_SETTING_VALUE, "Invalid value {} for setting \"{}\". "
+                                "Expected at most {}", value, change.name, std::numeric_limits<Int64>::max());
             settings.setIntegerSetting(change.name, value);
         }
     }
@@ -1066,6 +1077,7 @@ InterpreterExplainQuery::AnalyzedInnerQuery & InterpreterExplainQuery::getAnalyz
 
     const auto analyze_settings = checkAndGetSettings<QueryAnalyzeSettings>(ast.getSettings());
     result->query_plan_options = analyze_settings.query_plan_options;
+    result->query_plan_options.mask_secrets = !canDisplaySecrets(getContext());
     result->time = analyze_settings.query_plan_options.time;
 
     /// Turns join statistics on for this query. It must happen before any interpreter is built: every
@@ -1238,6 +1250,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 }
 
             auto settings = checkAndGetSettings<QueryPlanSettings>(ast_settings, pretty_version);
+            settings.query_plan_options.mask_secrets = !canDisplaySecrets(query_context);
 
             if (settings.query_plan_options.tree)
             {
@@ -1259,9 +1272,27 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                     throw Exception(ErrorCodes::BAD_ARGUMENTS, "Option 'fragments' requires option 'optimize'");
             }
 
+            if (settings.optimizations >= 0)
+            {
+                if (!settings.optimize)
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Option 'optimizations' requires option 'optimize'");
+                /// The fragments are cut from the fully optimized plan, not from the plan after N optimizations.
+                if (settings.query_plan_options.fragments)
+                    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'optimizations' is not supported with option 'fragments'");
+                if (settings.query_plan_options.tree)
+                    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'optimizations' is not supported with option 'tree'");
+                /// The plans of remote shards are explained without the option, so they would be fully optimized.
+                if (settings.query_plan_options.distributed)
+                    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'optimizations' is not supported with option 'distributed'");
+
+                /// The plan before any optimization, the same as with `optimize = 0`.
+                if (settings.optimizations == 0)
+                    settings.optimize = false;
+            }
+
             /// The `json = 1` document: a one-element array holding `element`, written as one record. `fragments = 1`
             /// writes its keys in camelCase, the keys of the steps too, so a reader of it sees one style.
-            const auto write_json = [&](std::unique_ptr<JSONBuilder::JSONMap> element, bool camel_case_keys)
+            const auto write_json = [&](std::unique_ptr<JSONBuilder::JSONMap> element, bool camel_case_keys, WriteBuffer & out)
             {
                 auto plan_array = std::make_unique<JSONBuilder::JSONArray>();
                 plan_array->add(std::move(element));
@@ -1272,7 +1303,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 format_settings.json.escape_forward_slashes = false;
 
                 JSONBuilder::FormatSettings json_format_settings{.settings = format_settings, .camel_case_keys = camel_case_keys};
-                JSONBuilder::FormatContext format_context{.out = buf};
+                JSONBuilder::FormatContext format_context{.out = out};
 
                 plan_array->format(json_format_settings, format_context);
 
@@ -1280,6 +1311,27 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
             };
 
             QueryPlan plan;
+
+            /// Writes `plan` as `EXPLAIN` shows it, with the options of the query.
+            const auto render_plan = [&](WriteBuffer & out)
+            {
+                if (settings.json)
+                {
+                    if (settings.query_plan_options.distributed)
+                        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'distributed' is not supported with option 'json'");
+
+                    /// Add extra layers to make plan look more like from postgres.
+                    auto plan_map = std::make_unique<JSONBuilder::JSONMap>();
+                    plan_map->add("Plan", plan.explainPlan(settings.query_plan_options));
+                    write_json(std::move(plan_map), /*camel_case_keys=*/ false, out);
+                }
+                else
+                    plan.explainPlan(
+                        out, settings.query_plan_options, 0, query_context->getSettingsRef()[Setting::query_plan_max_step_description_length]);
+            };
+
+            /// `EXPLAIN PLAN optimizations = N`: renders the plan after the N-th optimization and keeps the text to the end.
+            std::optional<OptimizationSnapshots> snapshots;
 
             ContextPtr context;
 
@@ -1301,7 +1353,22 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 optimization_settings.is_explain = true;
                 optimization_settings.use_skip_indexes_on_data_read_at_execution = getContext()->getSettingsRef()[Setting::use_skip_indexes_on_data_read];
                 optimization_settings.max_step_description_length = query_context->getSettingsRef()[Setting::query_plan_max_step_description_length];
-                plan.optimize(optimization_settings);
+                if (settings.optimizations > 0)
+                {
+                    snapshots.emplace(
+                        plan,
+                        static_cast<size_t>(settings.optimizations),
+                        query_context->getSettingsRef()[Setting::query_plan_max_step_description_length],
+                        [&]
+                        {
+                            WriteBufferFromOwnString out;
+                            render_plan(out);
+                            return out.str();
+                        });
+                    plan.optimize(optimization_settings, *snapshots);
+                }
+                else
+                    plan.optimize(optimization_settings);
 
                 if (settings.query_plan_options.fragments || settings.query_plan_options.tree)
                 {
@@ -1309,7 +1376,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                     const auto build_explain = [&](const FragmentGraph & graph)
                     {
                         if (settings.json)
-                            write_json(explainAsFragmentsJSON(graph, settings.query_plan_options), /*camel_case_keys=*/ true);
+                            write_json(explainAsFragmentsJSON(graph, settings.query_plan_options), /*camel_case_keys=*/ true, buf);
                         else if (settings.query_plan_options.tree)
                             explainAsTree(graph, buf, settings.query_plan_options, max_step_description_length);
                         else
@@ -1335,18 +1402,14 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 }
             }
 
-            if (settings.json)
+            /// Nothing is kept without the option or with fewer than N optimizations: then write the fully optimized plan.
+            if (snapshots && snapshots->getOutput())
             {
-                if (settings.query_plan_options.distributed)
-                    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'distributed' is not supported with option 'json'");
-
-                /// Add extra layers to make plan look more like from postgres.
-                auto plan_map = std::make_unique<JSONBuilder::JSONMap>();
-                plan_map->add("Plan", plan.explainPlan(settings.query_plan_options));
-                write_json(std::move(plan_map), /*camel_case_keys=*/ false);
+                const auto & output = *snapshots->getOutput();
+                buf.write(output.data(), output.size());
             }
             else
-                plan.explainPlan(buf, settings.query_plan_options, 0, query_context->getSettingsRef()[Setting::query_plan_max_step_description_length]);
+                render_plan(buf);
             break;
         }
         case ASTExplainQuery::QueryPipeline:
@@ -1423,6 +1486,9 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 throw Exception(ErrorCodes::INCORRECT_QUERY, "Only SELECT is supported for EXPLAIN ESTIMATE query");
 
             auto settings = checkAndGetSettings<QueryPlanSettings>(ast.getSettings());
+            /// The estimates are collected from the pipeline, which needs the fully optimized plan.
+            if (settings.optimizations >= 0)
+                throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Option 'optimizations' is not supported in EXPLAIN ESTIMATE");
             QueryPlan plan;
             ContextPtr context = query_context;
 
@@ -1440,6 +1506,8 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
             // it (through QueryPlanResourceHolder).
             auto optimization_settings = QueryPlanOptimizationSettings(context);
             optimization_settings.use_skip_indexes_on_data_read_at_execution = getContext()->getSettingsRef()[Setting::use_skip_indexes_on_data_read];
+            /// `explainEstimate` reads the counters that `ReadFromMergeTree` fills when it is built into this pipeline.
+            optimization_settings.make_distributed_plan = false;
             auto builder = plan.buildQueryPipeline(optimization_settings, BuildQueryPipelineSettings(context));
 
             plan.explainEstimate(res_columns);
