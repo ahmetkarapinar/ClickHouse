@@ -3,6 +3,7 @@
 #include <Core/Names.h>
 #include <Core/SortDescription.h>
 #include <Processors/QueryPlan/IQueryPlanStep.h>
+#include <Processors/QueryPlan/Optimizations/OptimizationSnapshots.h>
 #include <Processors/QueryPlan/Optimizations/Optimizations.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 
@@ -17,6 +18,7 @@ namespace DB
 
 class ActionsDAG;
 class ReadFromMergeTree;
+class SourceStepWithFilter;
 
 struct IDescriptionHolder
 {
@@ -82,6 +84,12 @@ enum class FilterResult
 /// True if the subtree can produce totals, also through a remote server, the query result cache or a nested plan.
 [[nodiscard]] bool canProduceTotals(QueryPlan::Node & root);
 
+/// True if the subtree reads an exchange. Its producers wait until it is read, so it must not be dropped.
+[[nodiscard]] bool readsExchange(const QueryPlan::Node & root);
+
+/// True for a step that sends or receives the data of an exchange of a distributed plan.
+[[nodiscard]] bool isExchangeEndpointStep(const IQueryPlanStep & step);
+
 /// The reason `make_distributed_plan` cannot distribute the plan, or nullopt.
 [[nodiscard]] std::optional<PreformattedMessage>
 getReasonPlanCannotBeDistributed(QueryPlan::Node & root, const QueryPlanOptimizationSettings & optimization_settings);
@@ -90,9 +98,20 @@ getReasonPlanCannotBeDistributed(QueryPlan::Node & root, const QueryPlanOptimiza
 
 [[nodiscard]] bool dagContainsNonDeterministicFunction(const ActionsDAG & dag);
 
+/// Whether every server that runs the expression over the same rows gets the same values. Stricter than
+/// `!dagContainsNonDeterministicFunction`: `queryID` or `randConstant` with a column has one value in a server, but another
+/// server creates the function again from the plan and gets another value.
+[[nodiscard]] bool dagGivesSameValuesOnEachServer(const ActionsDAG & dag);
+
+/// Whether each run of the read over the same parts gives the same rows, so more than one task can run it, each for itself.
+[[nodiscard]] bool givesSameRowsInEachRun(const SourceStepWithFilter & read);
+
 [[nodiscard]] bool dagReadsUnspecifiedValueUnderNull(const ActionsDAG & dag);
 
 [[nodiscard]] bool nodeReadsUnspecifiedValueUnderNull(const ActionsDAG::Node * root);
+
+/// Like `nodeReadsUnspecifiedValueUnderNull`, but only for the function of the node itself (or the lambda a COLUMN node holds), not its children.
+[[nodiscard]] bool nodeFunctionReadsUnspecifiedValueUnderNull(const ActionsDAG::Node & node);
 
 /// True when the expression holds a function that is non-deterministic within the query (`rand`), stateful
 /// (`rowNumberInAllBlocks`, `aiEmbed`), or has observable side effects (`sleep`), so an observer can see how
@@ -166,9 +185,18 @@ bool isPassthroughExpressionWithRenames(const IQueryPlanStep & step);
 /// needs. Shared by both lazy materialization paths, so that they agree on it.
 bool canUseLazyMaterializationForReadingStep(ReadFromMergeTree * reading);
 
+/// A rewrite that finds its columns by names cannot tell two columns of one name apart.
+bool hasDuplicatedNames(const Block & header);
+
+/// Calls `on_enter` for each node before its children and `on_leave` after them. Calls `checkSnapshot` before the traversal
+/// and after each callback, so that one callback at one node is one optimization. A traversal that is only a part of one
+/// optimization passes `nullptr`.
 template <typename Func1, typename Func2 = NoOp>
-void traverseQueryPlan(Stack & stack, QueryPlan::Node & root, Func1 && on_enter, Func2 && on_leave = {})
+void traverseQueryPlan(
+    Stack & stack, QueryPlan::Node & root, OptimizationSnapshots * optimization_snapshots, Func1 && on_enter, Func2 && on_leave = {})
 {
+    checkSnapshot(optimization_snapshots);
+
     stack.clear();
     stack.push_back({.node = &root});
 
@@ -181,6 +209,7 @@ void traverseQueryPlan(Stack & stack, QueryPlan::Node & root, Func1 && on_enter,
             if (frame.next_child == 0)
             {
                 on_enter(*frame.node);
+                checkSnapshot(optimization_snapshots);
             }
         }
 
@@ -196,6 +225,7 @@ void traverseQueryPlan(Stack & stack, QueryPlan::Node & root, Func1 && on_enter,
         if constexpr (!std::is_same_v<Func2, NoOp>)
         {
             on_leave(*frame.node);
+            checkSnapshot(optimization_snapshots);
         }
 
         stack.pop_back();

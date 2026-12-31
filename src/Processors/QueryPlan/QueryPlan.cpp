@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/SensitiveDataMasker.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/DequeWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
+#include <Core/DistributedExecutionFormats.h>
 #include <memory>
 #include <ranges>
 #include <stack>
@@ -26,15 +28,18 @@
 #include <Processors/IProcessor.h>
 #include <Processors/QueryPlan/Profiling/Analysis/AnalyzePlanStats.h>
 #include <Processors/QueryPlan/BuildQueryPipelineSettings.h>
+#include <Processors/QueryPlan/BuildRuntimeFilterStep.h>
 #include <QueryPipeline/receiveExchangeStreams.h>
 #include <Processors/QueryPlan/CommonSubplanReferenceStep.h>
 #include <Processors/QueryPlan/CreatingSetsStep.h>
+#include <Processors/QueryPlan/MaterializingCTEStep.h>
 #include <Processors/QueryPlan/DistributedPlanSets.h>
 #include <Processors/QueryPlan/ExchangeLookup.h>
 #include <Processors/QueryPlan/ExpressionStep.h>
 #include <Processors/QueryPlan/FilterStep.h>
 #include <Processors/QueryPlan/GatherSendStep.h>
 #include <Processors/QueryPlan/IQueryPlanStep.h>
+#include <Processors/QueryPlan/Optimizations/OptimizationSnapshots.h>
 #include <Processors/QueryPlan/Optimizations/Optimizations.h>
 #include <Processors/QueryPlan/Optimizations/Utils.h>
 #include <Processors/QueryPlan/QueryPlan.h>
@@ -267,15 +272,17 @@ QueryPipelineBuilderPtr QueryPlan::buildQueryPipeline(
         convertToDistributed(effective_settings);
 
     /// Read while the `ActionsDAG`s are still in the steps: building the pipeline below moves them
-    /// into the `ExpressionActions`, and the names are derived from them. Only over the child plans
-    /// the steps already hold, unlike `explainPlan`: asking a step to build one would make
-    /// capturing the plan change the work the query does.
+    /// into the `ExpressionActions`, and the names and the shape hash are derived from them. Only
+    /// over the child plans the steps already hold, unlike `explainPlan`: asking a step to build one
+    /// would make capturing the plan change the work the query does. If this throws, the plan is not
+    /// captured, and the query runs on.
     PrettyNamesPerPlan pretty_names;
     if (log_capture)
     {
         try
         {
             pretty_names = QueryPlanFormat::buildPrettyNamesPerPlan(*this, /*only_built_child_plans=*/ true);
+            log_capture->captureShapeHash(*this);
         }
         catch (...)
         {
@@ -552,6 +559,14 @@ static void explainStep(
         description = pretty_description;
     }
 
+    String masked_description;
+    if (options.mask_secrets && max_description_length && description.size() > max_description_length)
+    {
+        /// Masked before it is cut: the masking of the whole output does not find a cut secret.
+        masked_description = description;
+        maskExplainText(masked_description);
+        description = masked_description;
+    }
     if (max_description_length)
         description = description.substr(0, max_description_length);
     if (options.description && !description.empty())
@@ -803,6 +818,7 @@ void QueryPlan::explainPlan(
         .compact = options.compact,
         .pretty = options.pretty,
         .inside_explain_analyze = steps_to_stats != nullptr,
+        .optimizations_snapshot = options.optimizations_snapshot,
         .pretty_names = plan_pretty_names ? plan_pretty_names->pretty_names : empty_pretty_names.pretty_names,
         .runtime_filter_names = plan_pretty_names ? plan_pretty_names->runtime_filter_names : empty_pretty_names.runtime_filter_names
     };
@@ -814,6 +830,13 @@ void QueryPlan::explainPlan(
         while (options.actions && settings.compact && node->step->getName() == "Expression" && !node->children.empty())
             node = node->children[0];
         return node;
+    };
+
+    /// A snapshot prints no child plans: asking for them can make a step build them with the filters it has so far, and the
+    /// optimizations after it would use these plans.
+    const auto get_child_plans = [&](IQueryPlanStep & step)
+    {
+        return options.optimizations_snapshot ? QueryPlanRawPtrs{} : step.getChildPlans(/*for_explain=*/ true);
     };
 
     DequeWithMemoryTracking<ExplainPlan::Frame> stack;
@@ -850,7 +873,7 @@ void QueryPlan::explainPlan(
         {
             size_t child_idx = frame.next_child;
 
-            bool has_child_plans_below = !frame.node->step->getChildPlans(/*for_explain=*/ true).empty();
+            bool has_child_plans_below = !get_child_plans(*frame.node->step).empty();
             bool is_last = (frame.next_child + 1) == (frame.node->children.size()) && !has_child_plans_below;
             /// Skip the expression steps if we are in the compact mode
             auto * next_node = skip_expressions(frame.node->children[child_idx]);
@@ -863,7 +886,7 @@ void QueryPlan::explainPlan(
         }
         else
         {
-            auto child_plans = frame.node->step->getChildPlans(/*for_explain=*/ true);
+            auto child_plans = get_child_plans(*frame.node->step);
 
             std::string base_prefix;
             if (options.pretty && !child_plans.empty())
@@ -956,6 +979,7 @@ namespace QueryPlanOptimizations
 
 std::optional<PreformattedMessage> getReasonPlanUnsupportedForRemoteExecution(const QueryPlan::Node & root);
 bool planContainsLogicalExchange(const QueryPlan::Node & root);
+bool planContainsDistributedPlanTaskStep(const QueryPlan::Node & root);
 DistributedQueryPlan
 makeDistributedPlan(QueryPlan::Nodes nodes, QueryPlan::Node * root, const QueryPlanOptimizationSettings & optimization_settings);
 std::optional<PreformattedMessage>
@@ -1029,6 +1053,10 @@ bool QueryPlan::applyDistributedPlanFallbackToLocal(QueryPlanOptimizationSetting
     /// read-bucket vectors from the raw values.
     QueryPlanOptimizations::validateDistributedPlanBucketCounts(settings);
 
+    /// Only a task of a distributed plan has these steps. A plan from a client can hold them, and they cannot be distributed again.
+    if (QueryPlanOptimizations::planContainsDistributedPlanTaskStep(*root))
+        throwMissingDistributedPlanTaskLookup();
+
     const auto reason = QueryPlanOptimizations::getReasonPlanCannotBeDistributed(*root, settings);
     if (!reason.has_value())
     {
@@ -1066,6 +1094,16 @@ bool QueryPlan::tryMoveRootFilterToPrewhere()
     return QueryPlanOptimizations::tryMoveFilterToPrewhere(*root, nodes);
 }
 
+void QueryPlan::setOptimizationSnapshots(std::unique_ptr<OptimizationSnapshots> optimization_snapshots_)
+{
+    optimization_snapshots = std::move(optimization_snapshots_);
+}
+
+std::unique_ptr<OptimizationSnapshots> QueryPlan::releaseOptimizationSnapshots()
+{
+    return std::move(optimization_snapshots);
+}
+
 void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_settings)
 {
     ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::QueryPlanOptimizeMicroseconds);
@@ -1079,7 +1117,10 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     /// it removes redundant sorting steps, but keep underlying expressions,
     /// so "mergeExpressions" optimization handles them afterwards
     if (effective_settings.remove_redundant_sorting)
+    {
         QueryPlanOptimizations::tryRemoveRedundantSorting(root);
+        checkSnapshot(getOptimizationSnapshots());
+    }
 
     QueryPlanOptimizations::optimizeTreeFirstPass(effective_settings, *root, nodes, *this);
     QueryPlanOptimizations::optimizeTreeSecondPass(effective_settings, *root, nodes, *this);
@@ -1100,9 +1141,15 @@ void QueryPlan::optimize(const QueryPlanOptimizationSettings & optimization_sett
     /// in this plan is claimed. `resolveMaterializingCTEs` then only
     /// materializes the CTEs that were not already materialized inplace.
     if (effective_settings.build_sets)
+    {
         QueryPlanOptimizations::addStepsToBuildSets(effective_settings, *this, *root, nodes);
+        checkSnapshot(getOptimizationSnapshots());
+    }
     if (effective_settings.materialize_ctes)
+    {
         QueryPlanOptimizations::resolveMaterializingCTEs(effective_settings, *this, *root, nodes);
+        checkSnapshot(getOptimizationSnapshots());
+    }
 }
 
 
@@ -1208,7 +1255,9 @@ void QueryPlan::convertToDistributed(const QueryPlanOptimizationSettings & optim
             }
         }
 
-        auto context = CurrentThread::tryGetQueryContext();
+        ContextPtr context = optimization_settings.distributed_plan_query_context.lock();
+        if (!context)
+            context = CurrentThread::tryGetQueryContext();
         chassert(context);
         /// The query's single decision on where the plan runs. Every consumer below derives from it,
         /// directly or from `task_to_host_map` being null, so none of them re-reads the setting from
@@ -1229,8 +1278,11 @@ void QueryPlan::convertToDistributed(const QueryPlanOptimizationSettings & optim
         auto cancellation = std::make_shared<DistributedQueryCancellation>();
 
         /// Make plan stub that reads from the executor that executes the distributed plan
+        /// Read before the plan moves into its source.
+        const DistributedExecutionFormatsVersion result_formats = getDistributedExecutionFormats(distributed_plan.formats_version);
         Pipe run_distributed_plan(std::make_shared<ReadFromDistributedPlanSource>(
-            result_header, unique_query_id, std::move(distributed_plan), task_to_host_map, cancellation));
+            result_header, unique_query_id, std::move(distributed_plan), task_to_host_map, context, cancellation,
+            context->getProcessListElement()));
         Pipes pipes;
         pipes.emplace_back(std::move(run_distributed_plan));
 
@@ -1247,6 +1299,7 @@ void QueryPlan::convertToDistributed(const QueryPlanOptimizationSettings & optim
             exchange_descriptions,
             task_to_host_map ? ExchangeStreamSources{task_to_host_map->getExchangeStreamSourceHosts()} : ExchangeStreamSources{},
             temporary_files,
+            result_formats,
             context,
             execute_locally,
             cancellation);
@@ -1276,6 +1329,11 @@ void QueryPlan::convertToDistributed(const QueryPlanOptimizationSettings & optim
         /// In case of persisted exchange use ConcatProcessor to first execute the whole distributed plan and after that read the result from the file.
         if (final_result_exchange.kind == ExchangeDescription::Kind::Persisted)
             inputs.addTransform(std::make_shared<ConcatProcessor>(inputs.getSharedHeader(), inputs.numOutputPorts()));
+        else
+        {
+            /// The driving source outputs no rows, so a single output keeps the order of the result.
+            inputs.resize(1);
+        }
 
         /// Plan stub that will be used if distributed plan is enabled
         QueryPlan read_from_distributed;
@@ -1323,7 +1381,8 @@ void QueryPlan::convertToDistributed(const QueryPlanOptimizationSettings & optim
         if (final_result_exchange.kind == ExchangeDescription::Kind::Persisted)
             all_temporary_files_for_cleanup.push_back(result_stream_id.toString());
 
-        if (object_storage)
+        /// Local execution keeps every exchange in memory and writes no temporary files.
+        if (object_storage && !execute_locally)
         {
             auto temporary_files_cleaner = makeTemporaryFilesCleaner(object_storage, object_storage_path, all_temporary_files_for_cleanup);
             resources.custom_resources.emplace_back(std::move(temporary_files_cleaner));
@@ -1374,11 +1433,16 @@ void QueryPlan::explainEstimate(MutableColumns & columns) const
         size_t index = 0;
         const auto & database_name = counter.second->database_name;
         const auto & table_name = counter.second->table_name;
-        columns[index++]->insertData(database_name.c_str(), database_name.size());
-        columns[index++]->insertData(table_name.c_str(), table_name.size());
-        columns[index++]->insert(counter.second->parts);
-        columns[index++]->insert(counter.second->rows);
-        columns[index++]->insert(counter.second->marks);
+        columns[index]->insertData(database_name.c_str(), database_name.size());
+        ++index;
+        columns[index]->insertData(table_name.c_str(), table_name.size());
+        ++index;
+        columns[index]->insert(counter.second->parts);
+        ++index;
+        columns[index]->insert(counter.second->rows);
+        ++index;
+        columns[index]->insert(counter.second->marks);
+        ++index;
     }
 }
 
@@ -1529,10 +1593,59 @@ QueryPlan QueryPlan::cloneSubtree(Node * subplan_root, const QueryPlan & source_
     return result;
 }
 
-void QueryPlan::cloneSubplanAndReplace(Node * node_to_replace, Node * subplan_root, Nodes & nodes)
+QueryPlan QueryPlan::cloneSubtreeForShipping(Node * subplan_root, const QueryPlan & source_plan)
+{
+    QueryPlan result;
+    result.nodes.emplace_back(Node{ .step = {}, .children = {} });
+    auto * subplan_copy_root = &result.nodes.back();
+
+    /// Serialization skips the delayed steps, see `QueryPlan::serialize`. `BuildRuntimeFilterStep` does nothing on the receiver,
+    /// because it is sent without its key.
+    const auto skip_steps = [](const Node & node)
+    {
+        return typeid_cast<const DelayedCreatingSetsStep *>(node.step.get())
+            || typeid_cast<const DelayedMaterializingCTEsStep *>(node.step.get())
+            || typeid_cast<const BuildRuntimeFilterStep *>(node.step.get());
+    };
+    cloneSubplanAndReplace(subplan_copy_root, subplan_root, result.nodes, skip_steps);
+
+    /// So the conditions on these filters would pass every row there. The receiver adds its own runtime filters.
+    for (auto & node : result.nodes)
+    {
+        auto * filter_step = typeid_cast<FilterStep *>(node.step.get());
+        if (!filter_step || !filter_step->removeJoinRuntimeFilterConditions())
+            continue;
+
+        /// There is nothing to filter by, but the step can still compute columns.
+        auto actions = filter_step->takeExpressionWithoutFilter();
+        if (filter_step->removesFilterColumn())
+            actions.dag.removeUnusedActions(false);
+        auto expression_step = std::make_unique<ExpressionStep>(filter_step->getInputHeaders().front(), std::move(actions));
+        expression_step->setStepDescription(*filter_step);
+        node.step = std::move(expression_step);
+    }
+
+    result.root = subplan_copy_root;
+    result.max_threads = source_plan.max_threads;
+    result.concurrency_control = source_plan.concurrency_control;
+    result.resources.append(source_plan.resources);
+    return result;
+}
+
+void QueryPlan::cloneSubplanAndReplace(
+    Node * node_to_replace, Node * subplan_root, Nodes & nodes, const std::function<bool(const Node &)> & skip_node_predicate)
 {
     if (!subplan_root)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot clone subplan in place because subplan root is null");
+
+    const auto skip_nodes = [&](Node * node)
+    {
+        while (skip_node_predicate && node->children.size() == 1 && skip_node_predicate(*node))
+            node = node->children.front();
+        return node;
+    };
+
+    subplan_root = skip_nodes(subplan_root);
 
     struct Frame
     {
@@ -1572,7 +1685,7 @@ void QueryPlan::cloneSubplanAndReplace(Node * node_to_replace, Node * subplan_ro
         else
         {
             size_t next_child = frame.children.size();
-            auto * child = frame.node->children[next_child];
+            auto * child = skip_nodes(frame.node->children[next_child]);
 
             nodes.emplace_back(Node{ .step = {} });
             nodes.back().children.reserve(child->children.size());
